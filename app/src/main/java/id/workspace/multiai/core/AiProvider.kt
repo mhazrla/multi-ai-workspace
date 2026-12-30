@@ -14,7 +14,7 @@ enum class AiProvider(
         initial = "M",
         homeUrl = "https://muse.ai",
         allowedHosts = setOf("muse.ai", "www.muse.ai", "app.muse.ai"),
-        originRules = setOf("https://muse.ai", "https://www.muse.ai", "https://app.muse.ai")
+        originRules = setOf("https://muse.ai", "https://*.muse.ai")
     ),
     CLAUDE(
         id = "claude",
@@ -22,7 +22,7 @@ enum class AiProvider(
         initial = "C",
         homeUrl = "https://claude.ai",
         allowedHosts = setOf("claude.ai", "www.claude.ai", "console.anthropic.com", "anthropic.com"),
-        originRules = setOf("https://claude.ai", "https://www.claude.ai")
+        originRules = setOf("https://claude.ai", "https://*.claude.ai")
     ),
     GEMINI(
         id = "gemini",
@@ -30,7 +30,7 @@ enum class AiProvider(
         initial = "G",
         homeUrl = "https://gemini.google.com",
         allowedHosts = setOf("gemini.google.com", "aistudio.google.com", "bard.google.com"),
-        originRules = setOf("https://gemini.google.com", "https://aistudio.google.com")
+        originRules = setOf("https://gemini.google.com", "https://aistudio.google.com", "https://*.google.com")
     ),
     CHATGPT(
         id = "chatgpt",
@@ -38,7 +38,7 @@ enum class AiProvider(
         initial = "O",
         homeUrl = "https://chatgpt.com",
         allowedHosts = setOf("chatgpt.com", "chat.openai.com", "auth.openai.com", "openai.com", "auth0.openai.com"),
-        originRules = setOf("https://chatgpt.com", "https://chat.openai.com")
+        originRules = setOf("https://chatgpt.com", "https://*.chatgpt.com", "https://*.openai.com")
     );
 
     companion object {

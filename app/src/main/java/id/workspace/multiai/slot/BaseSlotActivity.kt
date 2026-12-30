@@ -3,7 +3,6 @@ package id.workspace.multiai.slot
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.AlertDialog
-import android.app.DownloadManager
 import android.content.BroadcastReceiver
 import android.content.ContentValues
 import android.content.Context
@@ -20,18 +19,20 @@ import android.util.Base64
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
+import android.webkit.MimeTypeMap
 import android.webkit.PermissionRequest
 import android.webkit.SslErrorHandler
+import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
@@ -40,12 +41,14 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -61,12 +64,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import id.workspace.multiai.MainActivity
@@ -80,11 +85,17 @@ import id.workspace.multiai.core.Strings
 import id.workspace.multiai.core.WorkspaceStore
 import id.workspace.multiai.ui.components.AppIcons
 import id.workspace.multiai.ui.theme.WorkspaceTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.util.UUID
 import kotlin.math.roundToInt
 import kotlin.system.exitProcess
@@ -106,6 +117,13 @@ abstract class BaseSlotActivity : ComponentActivity() {
     private var blobFileName: String = "download.bin"
     private var blobMimeType: String = "application/octet-stream"
     private var blobBuffer: ByteArrayOutputStream? = null
+
+    private val downloadHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -166,20 +184,28 @@ abstract class BaseSlotActivity : ComponentActivity() {
         registerCloseReceiver()
         setupBackNavigation()
 
-        val root = FrameLayout(this)
-        webView = WebView(this)
-        configureWebView(webView)
-        root.addView(
-            webView,
-            FrameLayout.LayoutParams(
+        webView = WebView(this).apply {
+            layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
-        )
+        }
+        configureWebView(webView)
+        webView.loadUrl(provider.homeUrl)
 
-        val overlay = ComposeView(this).apply {
-            setContent {
-                WorkspaceTheme(themeId = themeId) {
+        setContent {
+            WorkspaceTheme(themeId = themeId) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(MaterialTheme.colorScheme.background)
+                        .systemBarsPadding()
+                ) {
+                    AndroidView(
+                        factory = { webView },
+                        modifier = Modifier.fillMaxSize()
+                    )
+
                     FloatingAssistPill(
                         slotName = slotName,
                         desktopMode = desktopModeState.value,
@@ -195,16 +221,6 @@ abstract class BaseSlotActivity : ComponentActivity() {
                 }
             }
         }
-        root.addView(
-            overlay,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        )
-        setContentView(root)
-
-        webView.loadUrl(provider.homeUrl)
     }
 
     override fun onResume() {
@@ -231,6 +247,7 @@ abstract class BaseSlotActivity : ComponentActivity() {
 
     override fun onDestroy() {
         runCatching { unregisterReceiver(closePoolReceiver) }
+        runCatching { webView.destroy() }
         super.onDestroy()
     }
 
@@ -394,15 +411,58 @@ abstract class BaseSlotActivity : ComponentActivity() {
             }
         }
 
-        wv.setDownloadListener(DownloadListener { url, userAgent, contentDisposition, mimetype, contentLength ->
-            if (url.startsWith("http://") || url.startsWith("https://")) {
-                startHttpDownload(url, userAgent, contentDisposition, mimetype, contentLength)
-            } else if (url.startsWith("blob:") || url.startsWith("data:")) {
-                val safeUrl = Json.encodeToString(kotlinx.serialization.serializer<String>(), url)
-                val safeMime = Json.encodeToString(kotlinx.serialization.serializer<String>(), mimetype ?: "application/octet-stream")
-                wv.evaluateJavascript("window.__wsFetchBlob && window.__wsFetchBlob($safeUrl, $safeMime);", null)
-            }
+        wv.setDownloadListener(DownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
+            triggerDownload(url, userAgent, contentDisposition, mimetype)
         })
+
+        // Long-press on images to save directly
+        wv.setOnLongClickListener {
+            val hit = wv.hitTestResult
+            val type = hit.type
+            val extra = hit.extra
+            if ((type == WebView.HitTestResult.IMAGE_TYPE || type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) &&
+                !extra.isNullOrBlank()
+            ) {
+                AlertDialog.Builder(this)
+                    .setTitle(Strings.tr(lang, "Simpan gambar", "Save image"))
+                    .setMessage(Strings.tr(lang, "Unduh gambar ini ke folder Downloads?", "Download this image to Downloads folder?"))
+                    .setPositiveButton(Strings.confirm(lang)) { _, _ ->
+                        triggerDownload(extra, wv.settings.userAgentString, null, "image/*")
+                    }
+                    .setNegativeButton(Strings.cancel(lang), null)
+                    .show()
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    private fun triggerDownload(
+        url: String,
+        userAgent: String?,
+        contentDisposition: String?,
+        mimetype: String?
+    ) {
+        when {
+            url.startsWith("http://") || url.startsWith("https://") -> {
+                startHttpDownload(url, userAgent, contentDisposition, mimetype)
+            }
+            url.startsWith("data:") -> {
+                saveDataUrl(url)
+            }
+            url.startsWith("blob:") -> {
+                val safeUrl = Json.encodeToString(kotlinx.serialization.serializer<String>(), url)
+                val safeMime = Json.encodeToString(
+                    kotlinx.serialization.serializer<String>(),
+                    mimetype ?: "application/octet-stream"
+                )
+                webView.evaluateJavascript(
+                    "window.__wsFetchBlob && window.__wsFetchBlob($safeUrl, $safeMime);",
+                    null
+                )
+            }
+        }
     }
 
     private fun grantMediaPermissions(request: PermissionRequest) {
@@ -453,57 +513,162 @@ abstract class BaseSlotActivity : ComponentActivity() {
         url: String,
         userAgent: String?,
         contentDisposition: String?,
-        mimeType: String?,
-        contentLength: Long
+        mimeType: String?
     ) {
-        val fileName = android.webkit.URLUtil.guessFileName(url, contentDisposition, mimeType)
-        runCatching {
-            val req = DownloadManager.Request(Uri.parse(url)).apply {
-                setMimeType(mimeType)
-                addRequestHeader("User-Agent", userAgent ?: buildUserAgent(desktopModeState.value))
-                CookieManager.getInstance().getCookie(url)?.let { addRequestHeader("Cookie", it) }
-                setTitle(fileName)
-                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+        val referer = webView.url ?: provider.homeUrl
+        val ua = userAgent ?: buildUserAgent(desktopModeState.value)
+        val cookie = CookieManager.getInstance().getCookie(url)
+        Toast.makeText(
+            this,
+            Strings.tr(lang, "Mengunduh...", "Downloading..."),
+            Toast.LENGTH_SHORT
+        ).show()
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            var resolvedName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+            var resolvedMime = mimeType ?: "application/octet-stream"
+            val result = runCatching {
+                val reqBuilder = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", ua)
+                    .header("Referer", referer)
+                if (!cookie.isNullOrBlank()) {
+                    reqBuilder.header("Cookie", cookie)
+                }
+                downloadHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        error("HTTP ${resp.code}")
+                    }
+                    val serverMime = resp.header("Content-Type")?.substringBefore(';')?.trim()
+                    if (!serverMime.isNullOrBlank() && serverMime != "application/octet-stream") {
+                        resolvedMime = serverMime
+                    }
+                    val serverDisp = resp.header("Content-Disposition") ?: contentDisposition
+                    resolvedName = normalizeFileName(
+                        URLUtil.guessFileName(url, serverDisp, resolvedMime),
+                        resolvedMime
+                    )
+                    val bytes = resp.body?.bytes() ?: error("Empty body")
+                    saveBytesToDownloads(resolvedName, resolvedMime, bytes)
+                    bytes.size.toLong()
+                }
             }
-            val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
-            dm.enqueue(req)
-            WorkspaceStore.appendDownload(
-                this,
-                DownloadEntry(
-                    id = UUID.randomUUID().toString(),
-                    slotId = slotId,
-                    fileName = fileName,
-                    mimeType = mimeType ?: "application/octet-stream",
-                    sizeBytes = contentLength.coerceAtLeast(0L),
-                    timestamp = System.currentTimeMillis(),
-                    success = true
-                )
-            )
-            Toast.makeText(this, "Downloading $fileName", Toast.LENGTH_SHORT).show()
-        }.onFailure { err ->
-            WorkspaceStore.appendDownload(
-                this,
-                DownloadEntry(
-                    id = UUID.randomUUID().toString(),
-                    slotId = slotId,
-                    fileName = fileName,
-                    mimeType = mimeType ?: "application/octet-stream",
-                    sizeBytes = 0L,
-                    timestamp = System.currentTimeMillis(),
-                    success = false,
-                    note = err.message ?: "error"
-                )
-            )
+
+            withContext(Dispatchers.Main) {
+                result.onSuccess { size ->
+                    WorkspaceStore.appendDownload(
+                        this@BaseSlotActivity,
+                        DownloadEntry(
+                            id = UUID.randomUUID().toString(),
+                            slotId = slotId,
+                            fileName = resolvedName,
+                            mimeType = resolvedMime,
+                            sizeBytes = size,
+                            timestamp = System.currentTimeMillis(),
+                            success = true
+                        )
+                    )
+                    Toast.makeText(
+                        this@BaseSlotActivity,
+                        Strings.tr(lang, "Tersimpan: $resolvedName", "Saved: $resolvedName"),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }.onFailure { err ->
+                    WorkspaceStore.appendDownload(
+                        this@BaseSlotActivity,
+                        DownloadEntry(
+                            id = UUID.randomUUID().toString(),
+                            slotId = slotId,
+                            fileName = resolvedName,
+                            mimeType = resolvedMime,
+                            sizeBytes = 0L,
+                            timestamp = System.currentTimeMillis(),
+                            success = false,
+                            note = err.message ?: "error"
+                        )
+                    )
+                    Toast.makeText(
+                        this@BaseSlotActivity,
+                        Strings.tr(lang, "Unduhan gagal: ${err.message}", "Download failed: ${err.message}"),
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
         }
+    }
+
+    private fun saveDataUrl(dataUrl: String) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                val comma = dataUrl.indexOf(',')
+                require(comma > 5) { "Invalid data URL" }
+                val meta = dataUrl.substring(5, comma)
+                val payload = dataUrl.substring(comma + 1)
+                val mime = meta.substringBefore(';').ifBlank { "application/octet-stream" }
+                val isBase64 = meta.contains(";base64", ignoreCase = true)
+                val bytes = if (isBase64) {
+                    Base64.decode(payload, Base64.DEFAULT)
+                } else {
+                    Uri.decode(payload).toByteArray(Charsets.UTF_8)
+                }
+                val fileName = normalizeFileName("download-${System.currentTimeMillis()}", mime)
+                saveBytesToDownloads(fileName, mime, bytes)
+                Triple(fileName, mime, bytes.size.toLong())
+            }
+            withContext(Dispatchers.Main) {
+                result.onSuccess { (name, mime, size) ->
+                    WorkspaceStore.appendDownload(
+                        this@BaseSlotActivity,
+                        DownloadEntry(
+                            id = UUID.randomUUID().toString(),
+                            slotId = slotId,
+                            fileName = name,
+                            mimeType = mime,
+                            sizeBytes = size,
+                            timestamp = System.currentTimeMillis(),
+                            success = true
+                        )
+                    )
+                    Toast.makeText(
+                        this@BaseSlotActivity,
+                        Strings.tr(lang, "Tersimpan: $name", "Saved: $name"),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }.onFailure { err ->
+                    Toast.makeText(
+                        this@BaseSlotActivity,
+                        Strings.tr(lang, "Unduhan gagal: ${err.message}", "Download failed: ${err.message}"),
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
+    }
+
+    private fun normalizeFileName(rawName: String, mimeType: String): String {
+        val clean = rawName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        if (clean.contains('.') && !clean.endsWith(".bin")) {
+            return clean
+        }
+        val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType) ?: when {
+            mimeType.contains("png") -> "png"
+            mimeType.contains("jpeg") || mimeType.contains("jpg") -> "jpg"
+            mimeType.contains("webp") -> "webp"
+            mimeType.contains("gif") -> "gif"
+            mimeType.contains("pdf") -> "pdf"
+            else -> "bin"
+        }
+        val base = clean.removeSuffix(".bin").ifBlank { "download-${System.currentTimeMillis()}" }
+        return "$base.$ext"
     }
 
     private fun handleBlobMessage(raw: String) {
         val obj = runCatching { Json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return
         when (obj["type"]?.jsonPrimitive?.content) {
             "begin" -> {
-                blobFileName = obj["name"]?.jsonPrimitive?.content ?: "download.bin"
                 blobMimeType = obj["mime"]?.jsonPrimitive?.content ?: "application/octet-stream"
+                val rawName = obj["name"]?.jsonPrimitive?.content ?: "export-${System.currentTimeMillis()}"
+                blobFileName = normalizeFileName(rawName, blobMimeType)
                 blobBuffer = ByteArrayOutputStream()
             }
             "chunk" -> {
@@ -514,7 +679,36 @@ abstract class BaseSlotActivity : ComponentActivity() {
             "finish" -> {
                 val bytes = blobBuffer?.toByteArray() ?: return
                 blobBuffer = null
-                saveBlobToDownloads(blobFileName, blobMimeType, bytes)
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val saved = runCatching { saveBytesToDownloads(blobFileName, blobMimeType, bytes) }
+                    withContext(Dispatchers.Main) {
+                        saved.onSuccess {
+                            WorkspaceStore.appendDownload(
+                                this@BaseSlotActivity,
+                                DownloadEntry(
+                                    id = UUID.randomUUID().toString(),
+                                    slotId = slotId,
+                                    fileName = blobFileName,
+                                    mimeType = blobMimeType,
+                                    sizeBytes = bytes.size.toLong(),
+                                    timestamp = System.currentTimeMillis(),
+                                    success = true
+                                )
+                            )
+                            Toast.makeText(
+                                this@BaseSlotActivity,
+                                Strings.tr(lang, "Tersimpan: $blobFileName", "Saved: $blobFileName"),
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }.onFailure { err ->
+                            Toast.makeText(
+                                this@BaseSlotActivity,
+                                Strings.tr(lang, "Unduhan gagal: ${err.message}", "Download failed: ${err.message}"),
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }
             }
             "error" -> {
                 blobBuffer = null
@@ -532,57 +726,72 @@ abstract class BaseSlotActivity : ComponentActivity() {
                         note = reason
                     )
                 )
+                runOnUiThread {
+                    Toast.makeText(
+                        this,
+                        Strings.tr(lang, "Unduhan gagal: $reason", "Download failed: $reason"),
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             }
         }
     }
 
-    private fun saveBlobToDownloads(fileName: String, mimeType: String, bytes: ByteArray) {
-        val resolver = contentResolver
-        val values = ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-            put(MediaStore.Downloads.MIME_TYPE, mimeType)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+    private fun saveBytesToDownloads(fileName: String, mimeType: String, bytes: ByteArray) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
-        }
-        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return
-        runCatching {
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: error("MediaStore insert failed")
             resolver.openOutputStream(uri)?.use { it.write(bytes) }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                values.clear()
-                values.put(MediaStore.Downloads.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
-            }
-            WorkspaceStore.appendDownload(
-                this,
-                DownloadEntry(
-                    id = UUID.randomUUID().toString(),
-                    slotId = slotId,
-                    fileName = fileName,
-                    mimeType = mimeType,
-                    sizeBytes = bytes.size.toLong(),
-                    timestamp = System.currentTimeMillis(),
-                    success = true
-                )
-            )
-            runOnUiThread {
-                Toast.makeText(this, "Saved $fileName", Toast.LENGTH_SHORT).show()
-            }
+                ?: error("Failed to open output stream")
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            if (!dir.exists()) dir.mkdirs()
+            val outFile = File(dir, fileName)
+            FileOutputStream(outFile).use { it.write(bytes) }
         }
     }
 
     companion object {
         private const val BLOB_HOOK_JS = """
             (function() {
-              if (window.__wsFetchBlob) return;
+              if (window.__wsBlobHooked) return;
+              window.__wsBlobHooked = true;
+              window.__wsBlobStash = new Map();
+              const origCreate = URL.createObjectURL.bind(URL);
+              URL.createObjectURL = function(obj) {
+                const url = origCreate(obj);
+                if (obj instanceof Blob) {
+                  window.__wsBlobStash.set(url, obj);
+                  if (window.__wsBlobStash.size > 10) {
+                    const first = window.__wsBlobStash.keys().next().value;
+                    window.__wsBlobStash.delete(first);
+                  }
+                }
+                return url;
+              };
               window.__wsFetchBlob = async function(url, mime) {
                 try {
                   if (!window.WorkspaceBlobBridge) return;
-                  const res = await fetch(url);
-                  const buf = await res.arrayBuffer();
+                  let blob = window.__wsBlobStash.get(url);
+                  if (!blob) {
+                    const res = await fetch(url);
+                    blob = await res.blob();
+                  }
+                  const buf = await blob.arrayBuffer();
                   const bytes = new Uint8Array(buf);
-                  const name = 'export-' + Date.now() + '.bin';
-                  window.WorkspaceBlobBridge.postMessage(JSON.stringify({type:'begin', name:name, mime:mime||'application/octet-stream'}));
+                  const finalMime = blob.type || mime || 'application/octet-stream';
+                  const name = 'export-' + Date.now();
+                  window.WorkspaceBlobBridge.postMessage(JSON.stringify({type:'begin', name:name, mime:finalMime}));
                   const chunk = 65536;
                   for (let i = 0; i < bytes.length; i += chunk) {
                     const slice = bytes.subarray(i, i + chunk);
@@ -603,7 +812,7 @@ abstract class BaseSlotActivity : ComponentActivity() {
 }
 
 @Composable
-private fun FloatingAssistPill(
+private fun BoxScope.FloatingAssistPill(
     slotName: String,
     desktopMode: Boolean,
     lang: AppLanguage,
@@ -613,87 +822,90 @@ private fun FloatingAssistPill(
     onCloseFreeRam: () -> Unit
 ) {
     var expanded by remember { mutableStateOf(false) }
-    var offsetX by remember { mutableFloatStateOf(24f) }
-    var offsetY by remember { mutableFloatStateOf(160f) }
+    var offsetX by remember { mutableFloatStateOf(0f) }
+    var offsetY by remember { mutableFloatStateOf(0f) }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        Column(
-            modifier = Modifier
-                .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
-                .pointerInput(Unit) {
-                    detectDragGestures { change, dragAmount ->
-                        change.consume()
-                        offsetX += dragAmount.x
-                        offsetY += dragAmount.y
-                    }
-                },
-            horizontalAlignment = Alignment.Start
-        ) {
-            Surface(
-                shape = RoundedCornerShape(24.dp),
-                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
-                modifier = Modifier
-                    .border(
-                        1.dp,
-                        MaterialTheme.colorScheme.outline,
-                        RoundedCornerShape(24.dp)
-                    )
-                    .clip(RoundedCornerShape(24.dp))
-                    .clickable { expanded = !expanded }
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(MaterialTheme.colorScheme.primary)
-                    )
-                    Text(
-                        text = slotName,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Icon(
-                        imageVector = if (expanded) AppIcons.Close else AppIcons.MoreVert,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(16.dp)
-                    )
+    Column(
+        modifier = Modifier
+            .align(Alignment.CenterEnd)
+            .padding(end = 10.dp)
+            .zIndex(10f)
+            .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
+            .pointerInput(Unit) {
+                detectDragGestures { change, dragAmount ->
+                    change.consume()
+                    offsetX += dragAmount.x
+                    offsetY += dragAmount.y
                 }
-            }
-
-            AnimatedVisibility(visible = expanded) {
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.95f),
+            },
+        horizontalAlignment = Alignment.End
+    ) {
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+            shadowElevation = 4.dp,
+            modifier = Modifier
+                .border(
+                    1.dp,
+                    MaterialTheme.colorScheme.outline,
+                    RoundedCornerShape(24.dp)
+                )
+                .clip(RoundedCornerShape(24.dp))
+                .clickable { expanded = !expanded }
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
                     modifier = Modifier
-                        .padding(top = 8.dp)
-                        .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(16.dp))
+                        .size(8.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(MaterialTheme.colorScheme.primary)
+                )
+                Text(
+                    text = slotName,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Icon(
+                    imageVector = if (expanded) AppIcons.Close else AppIcons.MoreVert,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+
+        AnimatedVisibility(visible = expanded) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+                shadowElevation = 6.dp,
+                modifier = Modifier
+                    .padding(top = 8.dp)
+                    .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(16.dp))
+            ) {
+                Column(
+                    modifier = Modifier.padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Column(
-                        modifier = Modifier.padding(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    PillMenuItem(AppIcons.Refresh, Strings.reload(lang)) {
+                        expanded = false; onReload()
+                    }
+                    PillMenuItem(
+                        AppIcons.Desktop,
+                        "${Strings.desktopMode(lang)}: ${if (desktopMode) "ON" else "OFF"}"
                     ) {
-                        PillMenuItem(AppIcons.Refresh, Strings.reload(lang)) {
-                            expanded = false; onReload()
-                        }
-                        PillMenuItem(
-                            AppIcons.Desktop,
-                            "${Strings.desktopMode(lang)}: ${if (desktopMode) "ON" else "OFF"}"
-                        ) {
-                            expanded = false; onToggleDesktop()
-                        }
-                        PillMenuItem(AppIcons.Account, Strings.backToDashboard(lang)) {
-                            expanded = false; onReturnDashboard()
-                        }
-                        PillMenuItem(AppIcons.Power, Strings.closeAndFreeRam(lang)) {
-                            expanded = false; onCloseFreeRam()
-                        }
+                        expanded = false; onToggleDesktop()
+                    }
+                    PillMenuItem(AppIcons.Account, Strings.backToDashboard(lang)) {
+                        expanded = false; onReturnDashboard()
+                    }
+                    PillMenuItem(AppIcons.Power, Strings.closeAndFreeRam(lang)) {
+                        expanded = false; onCloseFreeRam()
                     }
                 }
             }
