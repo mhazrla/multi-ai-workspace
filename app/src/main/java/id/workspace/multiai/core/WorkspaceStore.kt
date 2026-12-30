@@ -217,12 +217,16 @@ object WorkspaceStore {
         writeAtomic(file, json.encodeToString(profile))
     }
 
+    private val uuidRegex = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
     fun readAllSlotProfiles(context: Context): Map<String, SlotProfileCache> {
         val dir = runtimeDir(context)
         val files = dir.listFiles { _, name -> name.startsWith("profile_") && name.endsWith(".json") }
             ?: return emptyMap()
         return files.mapNotNull { f ->
             runCatching { json.decodeFromString<SlotProfileCache>(f.readText()) }.getOrNull()
+        }.map { p ->
+            if (uuidRegex.matches(p.detectedName.trim())) p.copy(detectedName = "") else p
         }.associateBy { it.slotId }
     }
 

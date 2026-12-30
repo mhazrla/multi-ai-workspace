@@ -535,14 +535,27 @@ abstract class BaseSlotActivity : ComponentActivity() {
         return true
     }
 
+    private fun isOpaqueId(s: String): Boolean {
+        val v = s.trim()
+        if (v.isEmpty()) return false
+        if (Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$").matches(v)) return true
+        if (Regex("^[0-9a-fA-F]{16,}$").matches(v)) return true
+        if (Regex("^(usr|user|org|acc|acct|sub|id)[_-][A-Za-z0-9_-]+$", RegexOption.IGNORE_CASE).matches(v)) return true
+        if (!v.contains(' ') && v.length >= 24 && Regex("^[A-Za-z0-9_-]+$").matches(v)) return true
+        return false
+    }
+
     private fun handleProfileMessage(raw: String) {
         val obj = runCatching { Json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return
         val detectedName = obj["name"]?.jsonPrimitive?.content.orEmpty().trim()
+            .takeUnless { isOpaqueId(it) }.orEmpty()
         val avatarUrl = obj["avatarUrl"]?.jsonPrimitive?.content.orEmpty().trim()
         if (detectedName.isBlank() && avatarUrl.isBlank()) return
 
         val existing = WorkspaceStore.readAllSlotProfiles(this)[slotId]
-        val finalName = detectedName.ifBlank { existing?.detectedName.orEmpty() }
+        val existingName = existing?.detectedName.orEmpty().trim()
+            .takeUnless { isOpaqueId(it) }.orEmpty()
+        val finalName = detectedName.ifBlank { existingName }
         val finalAvatar = avatarUrl.ifBlank { existing?.avatarUrl.orEmpty() }
 
         fun persistProfile(now: Long = System.currentTimeMillis()) {
@@ -1270,6 +1283,11 @@ abstract class BaseSlotActivity : ComponentActivity() {
                 const v = s.split('\n')[0].trim();
                 if (!v || v.length < 2 || v.length > 48) return '';
                 if (/^(profile|avatar|account|menu|settings|logo|muse|claude|gemini|chatgpt|login|sign in|home|new chat)$/i.test(v)) return '';
+                if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v)) return '';
+                if (/^[0-9a-f]{16,}$/i.test(v)) return '';
+                if (/^(usr|user|org|acc|acct|sub|id)[_-][A-Za-z0-9_-]+$/i.test(v)) return '';
+                if (!v.includes(' ') && v.length >= 24 && /^[A-Za-z0-9_-]+$/.test(v)) return '';
+                if (/^(https?:)?\/\//i.test(v)) return '';
                 return v;
               }
 
@@ -1301,12 +1319,22 @@ abstract class BaseSlotActivity : ComponentActivity() {
 
               function extractFromObj(obj, depth) {
                 if (!obj || typeof obj !== 'object' || depth > 4) return null;
-                const nameKeys = ['displayName', 'full_name', 'fullName', 'name', 'username', 'nickname'];
+                const nameKeys = ['displayName', 'display_name', 'full_name', 'fullName', 'agent_name', 'agentName', 'name', 'username', 'nickname'];
                 const avatarKeys = ['avatar_url', 'avatarUrl', 'avatar', 'picture', 'photoURL', 'photo_url', 'profile_image', 'image'];
                 let foundName = '';
                 let foundAvatar = '';
                 for (const k of nameKeys) {
                   if (typeof obj[k] === 'string' && !foundName) foundName = cleanName(obj[k]);
+                }
+                if (!foundName) {
+                  const first = obj.first_name || obj.firstName || obj.given_name || '';
+                  const last = obj.last_name || obj.lastName || obj.family_name || '';
+                  if (typeof first === 'string' && first.trim()) {
+                    foundName = cleanName((first.trim() + ' ' + (typeof last === 'string' ? last.trim() : '')).trim());
+                  }
+                }
+                if (!foundName && typeof obj.email === 'string' && obj.email.includes('@')) {
+                  foundName = cleanName(obj.email.split('@')[0]);
                 }
                 for (const k of avatarKeys) {
                   if (typeof obj[k] === 'string' && !foundAvatar) foundAvatar = resolveUrl(obj[k]);

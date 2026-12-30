@@ -13,8 +13,8 @@ android {
         applicationId = "id.workspace.multiai"
         minSdk = 28
         targetSdk = 35
-        versionCode = 12
-        versionName = "1.2.0"
+        versionCode = 13
+        versionName = "1.2.1"
     }
 
     val keystorePath = System.getenv("KEYSTORE_FILE")
