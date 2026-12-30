@@ -411,6 +411,9 @@ abstract class BaseSlotActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        if (::webView.isInitialized) {
+            webView.evaluateJavascript(PROFILE_PROBE_JS, null)
+        }
         webView.onPause()
         CookieManager.getInstance().flush()
         super.onPause()
@@ -528,26 +531,48 @@ abstract class BaseSlotActivity : ComponentActivity() {
         val finalName = detectedName.ifBlank { existing?.detectedName.orEmpty() }
         val finalAvatar = avatarUrl.ifBlank { existing?.avatarUrl.orEmpty() }
 
-        WorkspaceStore.writeSlotProfile(
-            this,
-            SlotProfileCache(
-                slotId = slotId,
-                detectedName = finalName,
-                avatarUrl = finalAvatar,
-                updatedAt = System.currentTimeMillis()
+        fun persistProfile(now: Long = System.currentTimeMillis()) {
+            WorkspaceStore.writeSlotProfile(
+                this,
+                SlotProfileCache(
+                    slotId = slotId,
+                    detectedName = finalName,
+                    avatarUrl = finalAvatar,
+                    updatedAt = now
+                )
             )
-        )
+        }
+
+        persistProfile()
 
         val avatarOut = WorkspaceStore.avatarFile(this, slotId)
         val urlChanged = finalAvatar.isNotBlank() && finalAvatar != existing?.avatarUrl
-        if (finalAvatar.startsWith("https://") && (!avatarOut.exists() || urlChanged)) {
+        if (finalAvatar.startsWith("data:image/") && finalAvatar.contains(";base64,") && (!avatarOut.exists() || urlChanged)) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                runCatching {
+                    val b64 = finalAvatar.substringAfter(";base64,")
+                    val bytes = Base64.decode(b64, Base64.DEFAULT)
+                    if (bytes.size in 100..1_048_576) {
+                        val tmp = File(avatarOut.parentFile, "${avatarOut.name}.tmp")
+                        tmp.writeBytes(bytes)
+                        if (!tmp.renameTo(avatarOut)) {
+                            avatarOut.writeBytes(bytes)
+                            tmp.delete()
+                        }
+                        persistProfile()
+                    }
+                }
+            }
+        } else if (finalAvatar.startsWith("https://") && (!avatarOut.exists() || urlChanged)) {
             val cookie = CookieManager.getInstance().getCookie(finalAvatar)
             val ua = buildUserAgent(desktopModeState.value)
+            val referer = AiProvider.fromId(providerId).homeUrl
             lifecycleScope.launch(Dispatchers.IO) {
                 runCatching {
                     val req = Request.Builder()
                         .url(finalAvatar)
                         .header("User-Agent", ua)
+                        .header("Referer", referer)
                         .apply { if (!cookie.isNullOrBlank()) header("Cookie", cookie) }
                         .build()
                     downloadHttpClient.newCall(req).execute().use { resp ->
@@ -560,6 +585,7 @@ abstract class BaseSlotActivity : ComponentActivity() {
                                     avatarOut.writeBytes(bytes)
                                     tmp.delete()
                                 }
+                                persistProfile()
                             }
                         }
                     }
@@ -1216,49 +1242,189 @@ abstract class BaseSlotActivity : ComponentActivity() {
         private const val PROFILE_PROBE_JS = """
             (function() {
               if (!window.WorkspaceProfileBridge) return;
-              try {
-                let bestImg = '';
-                let bestScore = -1;
-                const imgs = Array.from(document.querySelectorAll('img'));
-                for (const img of imgs) {
-                  const src = img.currentSrc || img.src || '';
-                  if (!src.startsWith('https://')) continue;
-                  const rect = img.getBoundingClientRect();
-                  if (rect.width < 18 || rect.height < 18 || rect.width > 120) continue;
-                  let score = 0;
-                  const meta = ((img.alt || '') + ' ' + (img.className || '') + ' ' + (img.getAttribute('aria-label') || '')).toLowerCase();
-                  if (meta.includes('avatar') || meta.includes('profile') || meta.includes('user') || meta.includes('account')) score += 5;
-                  if (src.includes('avatar') || src.includes('googleusercontent') || src.includes('gravatar') || src.includes('profile') || src.includes('fbcdn')) score += 4;
-                  if (rect.top < 120 || rect.bottom > window.innerHeight - 140) score += 2;
-                  if (Math.abs(rect.width - rect.height) <= 4) score += 2;
-                  if (score > bestScore) { bestScore = score; bestImg = src; }
-                }
 
-                let bestName = '';
-                const selectors = [
-                  '[data-testid*="profile"]',
-                  '[data-testid*="user"]',
-                  'button[aria-label*="Account"]',
-                  'button[aria-label*="Profile"]',
-                  'header img[alt]',
-                  'nav img[alt]'
-                ];
-                for (const sel of selectors) {
-                  const el = document.querySelector(sel);
-                  if (!el) continue;
-                  const cand = (el.getAttribute('alt') || el.getAttribute('aria-label') || el.innerText || '').trim();
-                  if (cand && cand.length >= 2 && cand.length <= 40 && !/^(profile|avatar|account|menu|settings)$/i.test(cand)) {
-                    bestName = cand.split('\n')[0].trim();
-                    break;
+              function cleanName(s) {
+                if (typeof s !== 'string') return '';
+                const v = s.split('\n')[0].trim();
+                if (!v || v.length < 2 || v.length > 48) return '';
+                if (/^(profile|avatar|account|menu|settings|logo|muse|claude|gemini|chatgpt|login|sign in|home|new chat)$/i.test(v)) return '';
+                return v;
+              }
+
+              function resolveUrl(raw) {
+                if (typeof raw !== 'string') return '';
+                const t = raw.trim();
+                if (!t) return '';
+                if (t.startsWith('data:image/')) return t;
+                try {
+                  const u = new URL(t, location.href).href;
+                  return u.startsWith('https://') ? u : '';
+                } catch (_) {
+                  return '';
+                }
+              }
+
+              function postProfile(name, avatarUrl) {
+                const n = cleanName(name);
+                const a = resolveUrl(avatarUrl);
+                if (!n && !a) return;
+                const key = n + '|' + a;
+                if (window.__slotraLastProfile === key) return;
+                window.__slotraLastProfile = key;
+                window.WorkspaceProfileBridge.postMessage(JSON.stringify({
+                  name: n,
+                  avatarUrl: a
+                }));
+              }
+
+              function extractFromObj(obj, depth) {
+                if (!obj || typeof obj !== 'object' || depth > 4) return null;
+                const nameKeys = ['displayName', 'full_name', 'fullName', 'name', 'username', 'nickname'];
+                const avatarKeys = ['avatar_url', 'avatarUrl', 'avatar', 'picture', 'photoURL', 'photo_url', 'profile_image', 'image'];
+                let foundName = '';
+                let foundAvatar = '';
+                for (const k of nameKeys) {
+                  if (typeof obj[k] === 'string' && !foundName) foundName = cleanName(obj[k]);
+                }
+                for (const k of avatarKeys) {
+                  if (typeof obj[k] === 'string' && !foundAvatar) foundAvatar = resolveUrl(obj[k]);
+                }
+                if (foundName && foundAvatar) return { name: foundName, avatarUrl: foundAvatar };
+                if (foundAvatar || (foundName && (obj.email || obj.id || obj.user_id || obj.uid))) {
+                  return { name: foundName, avatarUrl: foundAvatar };
+                }
+                const vals = Array.isArray(obj) ? obj : Object.values(obj);
+                for (const v of vals) {
+                  if (v && typeof v === 'object') {
+                    const sub = extractFromObj(v, depth + 1);
+                    if (sub && (sub.name || sub.avatarUrl)) return sub;
                   }
                 }
-                if (bestScore >= 4 || bestName) {
-                  window.WorkspaceProfileBridge.postMessage(JSON.stringify({
-                    name: bestName,
-                    avatarUrl: bestScore >= 4 ? bestImg : ''
-                  }));
+                return null;
+              }
+
+              function scanStorageAndNext() {
+                try {
+                  const nextEl = document.getElementById('__NEXT_DATA__');
+                  if (nextEl && nextEl.textContent) {
+                    const res = extractFromObj(JSON.parse(nextEl.textContent), 0);
+                    if (res) postProfile(res.name, res.avatarUrl);
+                  }
+                } catch (_) {}
+
+                const stores = [window.localStorage, window.sessionStorage];
+                for (const store of stores) {
+                  if (!store) continue;
+                  try {
+                    for (let i = 0; i < store.length; i++) {
+                      const k = store.key(i) || '';
+                      if (!/(user|profile|account|session|auth|me|clerk|supabase|firebase)/i.test(k)) continue;
+                      const raw = store.getItem(k);
+                      if (!raw || raw[0] !== '{') continue;
+                      try {
+                        const res = extractFromObj(JSON.parse(raw), 0);
+                        if (res) postProfile(res.name, res.avatarUrl);
+                      } catch (_) {}
+                    }
+                  } catch (_) {}
                 }
-              } catch (_) {}
+              }
+
+              function scanDom() {
+                try {
+                  let bestImg = '';
+                  let bestScore = -1;
+                  let bestImgEl = null;
+                  const imgs = Array.from(document.querySelectorAll('img'));
+                  for (const img of imgs) {
+                    const src = resolveUrl(img.currentSrc || img.src || '');
+                    if (!src) continue;
+                    const rect = img.getBoundingClientRect();
+                    const meta = ((img.alt || '') + ' ' + (img.className || '') + ' ' + (img.getAttribute('aria-label') || '') + ' ' + (img.getAttribute('title') || '')).toLowerCase();
+                    const looksLikeAvatarMeta = /(avatar|profile|user|account)/.test(meta);
+                    const looksLikeAvatarUrl = /(avatar|googleusercontent|gravatar|profile|clerk|cloudinary|fbcdn)/.test(src.toLowerCase());
+                    if (rect.width === 0 && !looksLikeAvatarMeta && !looksLikeAvatarUrl) continue;
+                    if (rect.width > 140) continue;
+                    let score = 0;
+                    if (looksLikeAvatarMeta) score += 5;
+                    if (looksLikeAvatarUrl) score += 4;
+                    if (rect.width >= 18 && rect.height >= 18) {
+                      if (rect.top < 120 || rect.bottom > window.innerHeight - 140) score += 2;
+                      if (Math.abs(rect.width - rect.height) <= 4) score += 2;
+                    }
+                    if (score > bestScore) {
+                      bestScore = score;
+                      bestImg = src;
+                      bestImgEl = img;
+                    }
+                  }
+
+                  let bestName = '';
+                  const selectors = [
+                    '[data-testid*="profile"]',
+                    '[data-testid*="user"]',
+                    '[class*="user-name"]',
+                    '[class*="username"]',
+                    '[class*="profile-name"]',
+                    'button[aria-label*="Account"]',
+                    'button[aria-label*="Profile"]',
+                    'header img[alt]',
+                    'nav img[alt]',
+                    'aside img[alt]'
+                  ];
+                  for (const sel of selectors) {
+                    const el = document.querySelector(sel);
+                    if (!el) continue;
+                    const cand = cleanName(el.getAttribute('alt') || el.getAttribute('aria-label') || el.getAttribute('title') || el.innerText || '');
+                    if (cand) {
+                      bestName = cand;
+                      break;
+                    }
+                  }
+                  if (!bestName && bestImgEl) {
+                    bestName = cleanName(bestImgEl.alt || bestImgEl.getAttribute('aria-label') || bestImgEl.getAttribute('title') || '');
+                    if (!bestName && bestImgEl.parentElement) {
+                      bestName = cleanName(bestImgEl.parentElement.innerText || '');
+                    }
+                  }
+                  if (bestScore >= 4 || bestName) {
+                    postProfile(bestName, bestScore >= 4 ? bestImg : '');
+                  }
+                } catch (_) {}
+              }
+
+              if (!window.__slotraFetchHooked && window.fetch) {
+                window.__slotraFetchHooked = true;
+                const origFetch = window.fetch;
+                window.fetch = function() {
+                  const p = origFetch.apply(this, arguments);
+                  try {
+                    const url = typeof arguments[0] === 'string' ? arguments[0] : (arguments[0] && arguments[0].url) || '';
+                    if (/(me|user|profile|account|session|auth|bootstrap|init|whoami)/i.test(url)) {
+                      p.then(function(resp) {
+                        if (!resp || !resp.ok) return;
+                        const ct = (resp.headers && resp.headers.get('content-type')) || '';
+                        if (!ct.includes('json')) return;
+                        resp.clone().json().then(function(data) {
+                          const res = extractFromObj(data, 0);
+                          if (res) postProfile(res.name, res.avatarUrl);
+                        }).catch(function() {});
+                      }).catch(function() {});
+                    }
+                  } catch (_) {}
+                  return p;
+                };
+              }
+
+              scanStorageAndNext();
+              scanDom();
+
+              if (!window.__slotraProfileTimer) {
+                window.__slotraProfileTimer = setInterval(function() {
+                  scanStorageAndNext();
+                  scanDom();
+                }, 4000);
+              }
             })();
         """
     }
