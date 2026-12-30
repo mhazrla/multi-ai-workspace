@@ -28,6 +28,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -943,7 +944,7 @@ private fun WhatsAppBubble(
                 }
 
                 val accentColor = MaterialTheme.colorScheme.primary
-                val annotated = remember(msg.text) {
+                val annotated = remember(msg.text, accentColor) {
                     buildAnnotatedString {
                         val words = msg.text.split(" ")
                         words.forEachIndexed { idx, w ->
