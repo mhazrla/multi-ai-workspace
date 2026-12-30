@@ -265,6 +265,13 @@ export class TalkRoom {
     if (request.method === 'POST' && url.pathname === '/ticket') {
       const body = await request.json().catch(() => ({}));
       if (!body.hash || !body.exp) return json({ ok: false, error: 'bad ticket' }, 400);
+      const now = Date.now();
+      const stored = await this.ctx.storage.list({ prefix: 'ticket:' });
+      const expiredKeys = [];
+      for (const [k, v] of stored) {
+        if (!v || Number(v.exp) < now) expiredKeys.push(k);
+      }
+      if (expiredKeys.length) await this.ctx.storage.delete(expiredKeys);
       await this.ctx.storage.put(`ticket:${body.hash}`, {
         name: String(body.name || 'Member'),
         role: String(body.role || 'member'),
@@ -529,7 +536,8 @@ export default {
         .bind(msgId)
         .all();
 
-      broadcastEvent(env, ctx, 'utama', { type: 'change', kind: 'vote', rev });
+      const msgRow = await env.DB.prepare('SELECT room FROM messages WHERE id = ?').bind(msgId).first();
+      broadcastEvent(env, ctx, msgRow?.room || 'utama', { type: 'change', kind: 'vote', rev });
       return json({ ok: true, message_id: msgId, votes: allVotes.results || [], rev });
     }
 
@@ -548,7 +556,7 @@ export default {
         return json({ ok: false, error: 'decision must be approved or rejected' }, 400);
       }
 
-      const msg = await env.DB.prepare('SELECT payload FROM messages WHERE id = ?').bind(msgId).first();
+      const msg = await env.DB.prepare('SELECT room, payload FROM messages WHERE id = ?').bind(msgId).first();
       if (!msg) return json({ ok: false, error: 'Message not found' }, 404);
 
       let payload = {};
@@ -569,7 +577,7 @@ export default {
         .bind(JSON.stringify(payload), rev, nowIso(), msgId)
         .run();
 
-      broadcastEvent(env, ctx, 'utama', { type: 'change', kind: 'approve', rev });
+      broadcastEvent(env, ctx, msg.room || 'utama', { type: 'change', kind: 'approve', rev });
       return json({ ok: true, message_id: msgId, status: decision, rev });
     }
 
@@ -617,7 +625,8 @@ export default {
       await env.DB.prepare('UPDATE messages SET pinned = ?, rev = ?, updated_at = ? WHERE id = ?')
         .bind(pinned, rev, nowIso(), msgId)
         .run();
-      broadcastEvent(env, ctx, 'utama', { type: 'change', kind: 'pin', rev });
+      const msgRow = await env.DB.prepare('SELECT room FROM messages WHERE id = ?').bind(msgId).first();
+      broadcastEvent(env, ctx, msgRow?.room || 'utama', { type: 'change', kind: 'pin', rev });
       return json({ ok: true, pinned: pinned === 1, rev });
     }
 
@@ -625,7 +634,7 @@ export default {
     const recallMatch = path.match(/^\/messages\/(\d+)\/recall$/);
     if (request.method === 'POST' && recallMatch) {
       const msgId = Number(recallMatch[1]);
-      const existing = await env.DB.prepare('SELECT sender FROM messages WHERE id = ?').bind(msgId).first();
+      const existing = await env.DB.prepare('SELECT room, sender FROM messages WHERE id = ?').bind(msgId).first();
       if (!existing) return json({ ok: false, error: 'Message not found' }, 404);
       if (actor.role !== 'admin' && existing.sender !== actor.name) {
         return json({ ok: false, error: 'Forbidden: only sender or admin can recall' }, 403);
@@ -634,7 +643,7 @@ export default {
       await env.DB.prepare("UPDATE messages SET deleted = 1, text = '', rev = ?, updated_at = ? WHERE id = ?")
         .bind(rev, nowIso(), msgId)
         .run();
-      broadcastEvent(env, ctx, 'utama', { type: 'change', kind: 'recall', rev });
+      broadcastEvent(env, ctx, existing.room || 'utama', { type: 'change', kind: 'recall', rev });
       return json({ ok: true, deleted: true, rev });
     }
 

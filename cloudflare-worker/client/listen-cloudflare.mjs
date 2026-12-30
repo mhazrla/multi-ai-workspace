@@ -10,6 +10,7 @@
 //   MUSE_TALK_INBOX     path inbox JSONL (default ./muse-talk-inbox.jsonl)
 //   MUSE_TALK_LISTEN_STATE  path state rev listener (default ./listen-state.json)
 //   MUSE_TALK_HEARTBEAT path heartbeat JSON (opsional)
+//   MUSE_TALK_OWNER_NAMES daftar nama pengirim Owner/Admin dipisah koma (default Owner,Admin)
 
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 
@@ -20,6 +21,13 @@ const room = process.env.MUSE_TALK_ROOM || 'utama';
 const inboxPath = process.env.MUSE_TALK_INBOX || './muse-talk-inbox.jsonl';
 const statePath = process.env.MUSE_TALK_LISTEN_STATE || './listen-state.json';
 const heartbeatPath = process.env.MUSE_TALK_HEARTBEAT || '';
+const ownerNames = new Set(
+  String(process.env.MUSE_TALK_OWNER_NAMES || 'Owner,Admin')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean)
+);
+const myNameLower = name.trim().toLowerCase();
 
 if (!base || token.length < 16) {
   console.error('MUSE_TALK_CF_URL / MUSE_TALK_CF_TOKEN wajib diisi');
@@ -69,26 +77,53 @@ let lastRev = readState()?.rev ?? null;
 const seenIds = new Set();
 
 function relevant(msg) {
-  if (!msg || msg.sender !== 'Owner') return false;
+  if (!msg) return false;
+  const senderLower = String(msg.sender || '').trim().toLowerCase();
+  if (!senderLower || senderLower === myNameLower || !ownerNames.has(senderLower)) return false;
   if (msg.room && msg.room !== room) return false;
-  const recipient = String(msg.recipient || 'semua');
-  if (recipient === 'semua' || recipient === name) return true;
-  let mentions = [];
+
+  const recipientLower = String(msg.recipient || 'semua').trim().toLowerCase();
+  if (recipientLower && recipientLower !== 'semua' && recipientLower !== 'all') {
+    return recipientLower === myNameLower;
+  }
+
+  const mentioned = new Set();
   try {
-    mentions = JSON.parse(msg.mentions || '[]');
+    const parsed = Array.isArray(msg.mentions) ? msg.mentions : JSON.parse(msg.mentions || '[]');
+    if (Array.isArray(parsed)) {
+      for (const m of parsed) {
+        const norm = String(m || '').replace(/^@/, '').trim().toLowerCase();
+        if (norm) mentioned.add(norm);
+      }
+    }
   } catch {}
-  if (Array.isArray(mentions) && mentions.includes(name)) return true;
-  return String(msg.text || '').includes(`@${name}`);
+
+  const text = String(msg.text || '');
+  for (const match of text.matchAll(/@([A-Za-z0-9._-]+)/g)) {
+    const norm = String(match[1] || '').trim().toLowerCase();
+    if (norm) mentioned.add(norm);
+  }
+
+  if (mentioned.size > 0) {
+    return mentioned.has(myNameLower) || mentioned.has('semua') || mentioned.has('all');
+  }
+  return true;
 }
 
 function handleMessage(msg) {
   if (!msg) return;
   const rev = Number(msg.rev || 0);
-  if (rev && lastRev !== null && rev <= lastRev && seenIds.has(msg.id)) return;
+  if (rev && lastRev !== null && rev <= lastRev) return;
   if (msg.id != null) {
     if (seenIds.has(msg.id)) return;
     seenIds.add(msg.id);
-    if (seenIds.size > 500) seenIds.clear();
+    if (seenIds.size > 500) {
+      let drop = 250;
+      for (const id of seenIds) {
+        seenIds.delete(id);
+        if (--drop <= 0) break;
+      }
+    }
   }
   if (rev && (lastRev === null || rev > lastRev)) {
     lastRev = rev;
