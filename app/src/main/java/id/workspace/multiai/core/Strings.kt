@@ -56,7 +56,7 @@ object Strings {
     fun noDownloads(lang: AppLanguage) = tr(lang, "Belum ada riwayat unduhan.", "No download history yet.")
 
     fun appearanceSection(lang: AppLanguage) = tr(lang, "Tampilan & Bahasa", "Appearance & Language")
-    fun themeLabel(lang: AppLanguage) = tr(lang, "Tema Warna (6 Gratis)", "Color Theme (6 Free)")
+    fun themeLabel(lang: AppLanguage) = tr(lang, "Tema Warna", "Color Theme")
     fun languageLabel(lang: AppLanguage) = tr(lang, "Bahasa", "Language")
     fun layoutLabel(lang: AppLanguage) = tr(lang, "Tampilan Daftar Akun", "Accounts Layout")
 

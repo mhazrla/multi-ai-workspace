@@ -88,7 +88,34 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import kotlin.math.abs
+
+private val LocalTimeFormatter: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("HH:mm", Locale.getDefault())
+private val LocalDateTimeFormatter: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.getDefault())
+
+private fun formatIsoToLocalTime(iso: String?): String {
+    if (iso.isNullOrBlank()) return ""
+    return runCatching {
+        Instant.parse(iso.trim()).atZone(ZoneId.systemDefault()).format(LocalTimeFormatter)
+    }.getOrElse {
+        if (iso.length >= 16) iso.substring(11, 16) else ""
+    }
+}
+
+private fun formatIsoToLocalDateTime(iso: String?): String {
+    if (iso.isNullOrBlank()) return "-"
+    return runCatching {
+        Instant.parse(iso.trim()).atZone(ZoneId.systemDefault()).format(LocalDateTimeFormatter)
+    }.getOrElse {
+        iso.take(16).replace('T', ' ').ifBlank { "-" }
+    }
+}
 
 private val MemberAvatarPalette = listOf(
     Color(0xFF4F46E5),
@@ -614,7 +641,7 @@ fun TalkScreen(
                                     ) {
                                         Text(room.title, style = MaterialTheme.typography.titleMedium)
                                         Text(
-                                            text = last?.createdAt?.let { if (it.length >= 16) it.substring(11, 16) else "" } ?: "",
+                                            text = formatIsoToLocalTime(last?.createdAt),
                                             style = MaterialTheme.typography.labelMedium,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -759,7 +786,7 @@ fun TalkScreen(
                                             Text(m.statusText, style = MaterialTheme.typography.bodyMedium)
                                         }
                                         Text(
-                                            text = "Terakhir cek: ${m.lastSeen?.take(16)?.replace('T', ' ') ?: "-"}",
+                                            text = "Terakhir cek: ${formatIsoToLocalDateTime(m.lastSeen)}",
                                             style = MaterialTheme.typography.labelMedium,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -911,7 +938,7 @@ private fun WhatsAppBubble(
     val bubbleColor = if (isOutgoing) palette.outgoingBubble else MaterialTheme.colorScheme.surface
     val textColor = if (isOutgoing) palette.outgoingBubbleText else MaterialTheme.colorScheme.onSurface
     val timeText = remember(msg.createdAt) {
-        if (msg.createdAt.length >= 16) msg.createdAt.substring(11, 16) else ""
+        formatIsoToLocalTime(msg.createdAt)
     }
 
     Row(
