@@ -225,8 +225,37 @@ fun TalkScreen(
     var editingMember by remember { mutableStateOf<TalkMember?>(null) }
     var stokFilter by remember { mutableStateOf("Semua") }
 
-    val memberDivisiMap = remember(members) {
-        members.associate { it.name.trim().lowercase() to it.divisi.trim() }
+    val memberDivisiMap = remember(members, slots, profiles) {
+        val map = mutableMapOf<String, String>()
+        members.forEach { m ->
+            val d = m.divisi.trim()
+            if (m.name.isNotBlank() && d.isNotBlank()) {
+                map[m.name.trim().lowercase()] = d
+            }
+        }
+        // Override with tag set on Muse accounts in the Akun tab
+        val slotTagByIndex = mutableMapOf<Int, String>()
+        slots.forEach { s ->
+            val tag = s.tag.trim()
+            if (tag.isNotBlank()) {
+                if (s.providerId == "muse") slotTagByIndex[s.index] = tag
+                val effectiveName = if (s.customRenamed) s.name else (profiles[s.slotId]?.detectedName?.ifBlank { s.name } ?: s.name)
+                listOf(s.name, effectiveName, effectiveName.replace(" ", "-"), "Muse-${s.index}")
+                    .map { it.trim().lowercase() }
+                    .filter { it.isNotBlank() }
+                    .forEach { key -> map[key] = tag }
+            }
+        }
+        // Also map members whose statusText is "Muse-1"/"Muse-2"/etc. to that slot's tag
+        members.forEach { m ->
+            val match = Regex("^muse[-_\\s]?(\\d+)$", RegexOption.IGNORE_CASE).find(m.statusText.trim())
+            val idx = match?.groupValues?.getOrNull(1)?.toIntOrNull()
+            val slotTag = idx?.let { slotTagByIndex[it] }
+            if (!slotTag.isNullOrBlank() && m.name.isNotBlank()) {
+                map[m.name.trim().lowercase()] = slotTag
+            }
+        }
+        map
     }
 
     val listState = rememberLazyListState()
@@ -503,6 +532,8 @@ fun TalkScreen(
                 slots.forEach { s ->
                     val n = if (s.customRenamed) s.name else (profiles[s.slotId]?.detectedName?.ifBlank { s.name } ?: s.name)
                     if (n.isNotBlank()) names.add(n.replace(" ", "-"))
+                    val t = s.tag.trim()
+                    if (t.isNotBlank()) names.add(t.replace(" ", "-"))
                 }
                 names.toList()
             }
@@ -851,7 +882,8 @@ fun TalkScreen(
                     ) {
                         items(members, key = { it.name }) { m ->
                             val avatarColor = MemberAvatarPalette[abs(m.name.hashCode()) % MemberAvatarPalette.size]
-                            val displayTitle = if (m.divisi.isNotBlank()) "${m.name} (${m.divisi})" else m.name
+                            val resolvedTag = memberDivisiMap[m.name.trim().lowercase()] ?: m.divisi.trim()
+                            val displayTitle = if (resolvedTag.isNotBlank()) "${m.name} ($resolvedTag)" else m.name
                             Surface(
                                 shape = RoundedCornerShape(16.dp),
                                 color = MaterialTheme.colorScheme.surface,
