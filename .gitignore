@@ -22,3 +22,5 @@ cloudflare-worker/.dev.vars
 *.key
 secrets/
 app/google-services.json
+*firebase-adminsdk*.json
+google-services.json
