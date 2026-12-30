@@ -1,0 +1,1119 @@
+<!doctype html>
+<html lang="id" data-theme="dark-lime">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Multi-AI Workspace — Mobile UI/UX Prototype</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #090B10;
+      --surface: #121620;
+      --elevated: #1A202E;
+      --hairline: rgba(255, 255, 255, 0.08);
+      --text: #F4F6FA;
+      --text-2: rgba(244, 246, 250, 0.68);
+      --text-3: rgba(244, 246, 250, 0.45);
+      --accent: #A3E635;
+      --on-accent: #090B10;
+      --accent-soft: rgba(163, 230, 53, 0.12);
+      --outgoing: #1E3318;
+      --outgoing-text: #F4F6FA;
+      --ok: #22C55E;
+      --warn: #F59E0B;
+      --err: #EF4444;
+      --shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      --font: "Plus Jakarta Sans", sans-serif;
+      --font-mono: "JetBrains Mono", monospace;
+    }
+    [data-theme="midnight-cyan"] {
+      --bg: #070B14; --surface: #101726; --elevated: #172236;
+      --accent: #22D3EE; --on-accent: #070B14; --accent-soft: rgba(34, 211, 238, 0.12); --outgoing: #112D3C;
+    }
+    [data-theme="obsidian-violet"] {
+      --bg: #0B0914; --surface: #151226; --elevated: #1F1B36;
+      --accent: #A78BFA; --on-accent: #0B0914; --accent-soft: rgba(167, 139, 250, 0.14); --outgoing: #271E45;
+    }
+    [data-theme="emerald-slate"] {
+      --bg: #08100E; --surface: #111D1A; --elevated: #182A25;
+      --accent: #34D399; --on-accent: #08100E; --accent-soft: rgba(52, 211, 153, 0.12); --outgoing: #11362B;
+    }
+    [data-theme="amber-carbon"] {
+      --bg: #110D08; --surface: #1C160F; --elevated: #282016;
+      --accent: #FBBF24; --on-accent: #110D08; --accent-soft: rgba(251, 191, 36, 0.13); --outgoing: #362811;
+    }
+    [data-theme="clean-light"] {
+      --bg: #F3F5F9; --surface: #FFFFFF; --elevated: #E9EEF5;
+      --hairline: rgba(15, 23, 42, 0.08);
+      --text: #0F172A; --text-2: rgba(15, 23, 42, 0.68); --text-3: rgba(15, 23, 42, 0.48);
+      --accent: #2563EB; --on-accent: #FFFFFF; --accent-soft: rgba(37, 99, 235, 0.10);
+      --outgoing: #DCFCE7; --outgoing-text: #0F172A;
+      --ok: #16A34A; --warn: #D97706; --err: #DC2626;
+      --shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+    button, input { font-family: var(--font); }
+    body {
+      font-family: var(--font);
+      background: #030407;
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 16px 12px 28px;
+      gap: 16px;
+    }
+
+    /* Preview Bar */
+    .preview-bar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px;
+      background: #121620; border: 1px solid rgba(255,255,255,0.1);
+      padding: 8px 16px; border-radius: 20px;
+    }
+    .preview-bar span { font-size: 12px; color: rgba(255,255,255,0.6); font-weight: 600; margin-right: 4px; }
+    .theme-pill {
+      border: none; background: #1A202E; color: #F4F6FA;
+      font-size: 12px; font-weight: 500; padding: 6px 12px; border-radius: 16px;
+      cursor: pointer; transition: 150ms ease;
+    }
+    .theme-pill.active { background: var(--accent); color: var(--on-accent); font-weight: 600; }
+
+    /* Phone Shell (390x844) */
+    .phone {
+      width: 390px; height: 844px; max-width: 100%;
+      background: var(--bg); color: var(--text);
+      border-radius: 40px; border: 1px solid var(--hairline);
+      box-shadow: 0 28px 80px rgba(0,0,0,0.65);
+      overflow: hidden; display: flex; flex-direction: column; position: relative;
+    }
+    @media (max-width: 440px) {
+      body { padding: 0; gap: 0; }
+      .preview-bar { width: 100%; border-radius: 0; }
+      .phone { width: 100%; height: calc(100vh - 54px); border-radius: 0; border: none; }
+    }
+
+    /* Realistic Android Status Bar */
+    .status-bar {
+      height: 32px; padding: 0 22px;
+      display: flex; align-items: center; justify-content: space-between;
+      font-size: 12px; font-weight: 600; color: var(--text);
+      background: var(--surface); flex-shrink: 0;
+    }
+    .status-bar.bg-canvas { background: var(--bg); }
+    .status-icons { display: flex; align-items: center; gap: 6px; opacity: 0.85; }
+
+    .screen-body {
+      flex: 1; overflow-y: auto; display: flex; flex-direction: column; min-height: 0;
+    }
+    .screen-body::-webkit-scrollbar { width: 0; }
+
+    /* Bottom Navigation (Thumb Zone, 8pt spacing) */
+    .bottom-nav {
+      background: var(--surface);
+      border-top: 1px solid var(--hairline);
+      display: grid; grid-template-columns: repeat(5, 1fr);
+      padding: 6px 6px 14px; flex-shrink: 0;
+    }
+    .nav-btn {
+      background: none; border: none; color: var(--text-3);
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      gap: 4px; min-height: 48px; font-size: 11px; font-weight: 500;
+      cursor: pointer; transition: 150ms ease;
+    }
+    .nav-btn:active { transform: scale(0.94); }
+    .nav-btn.active { color: var(--text); font-weight: 600; }
+    .nav-pill {
+      padding: 4px 14px; border-radius: 16px;
+      display: flex; align-items: center; justify-content: center;
+      transition: 180ms ease;
+    }
+    .nav-btn.active .nav-pill { background: var(--accent-soft); color: var(--accent); }
+
+    /* Typography & Layout (max 4 sizes, 2 weights, 8pt grid) */
+    .page-pad { padding: 16px; display: flex; flex-direction: column; gap: 16px; }
+    .t-title { font-size: 24px; font-weight: 700; letter-spacing: -0.02em; }
+    .t-head { font-size: 16px; font-weight: 600; }
+    .t-body { font-size: 14px; font-weight: 400; line-height: 1.45; }
+    .t-cap { font-size: 12px; font-weight: 500; color: var(--text-2); }
+    .t-num { font-family: var(--font-mono); font-size: 28px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
+
+    /* Tonal Surface Cards (no harsh border clutter) */
+    .tonal-card {
+      background: var(--surface);
+      border-radius: 20px;
+      padding: 16px;
+      box-shadow: var(--shadow);
+    }
+    .chip-strip { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 2px; }
+    .chip-strip::-webkit-scrollbar { display: none; }
+    .chip {
+      border: none; background: var(--surface); color: var(--text-2);
+      padding: 8px 14px; border-radius: 20px; font-size: 13px; font-weight: 500;
+      cursor: pointer; white-space: nowrap; transition: 150ms ease;
+      display: inline-flex; align-items: center; gap: 6px;
+    }
+    .chip:active { transform: scale(0.96); }
+    .chip.active { background: var(--accent); color: var(--on-accent); font-weight: 600; }
+
+    .btn-primary {
+      background: var(--accent); color: var(--on-accent);
+      border: none; border-radius: 24px; height: 48px; width: 100%;
+      font-size: 14px; font-weight: 600; cursor: pointer;
+      display: flex; align-items: center; justify-content: center; gap: 8px;
+      box-shadow: inset 0 1px 0 rgba(255,255,255,0.22);
+      transition: 150ms ease;
+    }
+    .btn-primary:active { transform: scale(0.98); }
+    .btn-soft {
+      background: var(--accent-soft); color: var(--accent);
+      border: none; border-radius: 20px; height: 38px; padding: 0 14px;
+      font-size: 13px; font-weight: 600; cursor: pointer;
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    }
+    .icon-btn {
+      background: none; border: none; color: var(--text-2);
+      width: 44px; height: 44px; border-radius: 22px;
+      display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+    }
+    .icon-btn:active { background: var(--elevated); }
+
+    /* ================= WHATSAPP-STYLE TALK ================= */
+    .wa-inbox-header {
+      background: var(--bg);
+      padding: 8px 16px 12px;
+      display: flex; flex-direction: column; gap: 12px;
+    }
+    .search-box {
+      background: var(--surface);
+      border-radius: 22px;
+      height: 44px;
+      padding: 0 16px;
+      display: flex; align-items: center; gap: 10px;
+      color: var(--text-3); font-size: 14px;
+    }
+    .search-box input {
+      flex: 1; background: none; border: none; outline: none;
+      color: var(--text); font-size: 14px;
+    }
+    .wa-room-row {
+      display: flex; align-items: center; gap: 14px;
+      padding: 12px 16px; cursor: pointer; transition: 120ms ease;
+    }
+    .wa-room-row:active { background: var(--surface); }
+    .wa-avatar {
+      width: 48px; height: 48px; border-radius: 24px;
+      display: flex; align-items: center; justify-content: center;
+      font-weight: 700; font-size: 18px; flex-shrink: 0; color: #fff;
+    }
+    .unread-badge {
+      background: var(--accent); color: var(--on-accent);
+      font-size: 11px; font-weight: 700; min-width: 20px; height: 20px;
+      border-radius: 10px; padding: 0 6px;
+      display: inline-flex; align-items: center; justify-content: center;
+    }
+
+    /* Active Chat Room */
+    .wa-chat-header {
+      background: var(--surface);
+      padding: 6px 8px 8px 4px;
+      display: flex; align-items: center; gap: 6px;
+      border-bottom: 1px solid var(--hairline);
+      flex-shrink: 0;
+    }
+    .wa-feed {
+      flex: 1; overflow-y: auto; padding: 12px 12px 16px;
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .date-pill {
+      align-self: center;
+      background: var(--surface);
+      color: var(--text-2);
+      font-size: 11px; font-weight: 600;
+      padding: 5px 12px; border-radius: 12px;
+      margin: 6px 0 8px;
+    }
+    .msg-group { display: flex; flex-direction: column; gap: 3px; }
+    .msg-row { display: flex; align-items: flex-end; gap: 8px; width: 100%; }
+    .msg-row.out { justify-content: flex-end; }
+    .bubble {
+      max-width: 78%; min-width: 96px;
+      padding: 9px 12px 7px;
+      font-size: 14px; line-height: 1.42;
+      box-shadow: 0 1px 2px rgba(0,0,0,0.18);
+    }
+    .bubble.in {
+      background: var(--surface);
+      border-radius: 16px 16px 16px 4px;
+    }
+    .bubble.in.cont { border-radius: 4px 16px 16px 16px; }
+    .bubble.out {
+      background: var(--outgoing);
+      color: var(--outgoing-text);
+      border-radius: 16px 16px 4px 16px;
+    }
+    .bubble-sender { font-size: 12px; font-weight: 600; color: var(--accent); margin-bottom: 3px; }
+    .mention { color: var(--accent); font-weight: 600; }
+    .bubble-meta {
+      display: flex; align-items: center; justify-content: flex-end; gap: 4px;
+      margin-top: 3px; font-family: var(--font-mono); font-size: 10.5px; color: var(--text-3);
+    }
+
+    .poll-card-opt {
+      margin-top: 8px; background: var(--elevated);
+      border-radius: 12px; padding: 9px 10px; cursor: pointer;
+    }
+    .poll-bar-bg { height: 5px; background: rgba(128,128,128,0.2); border-radius: 3px; margin-top: 6px; overflow: hidden; }
+    .poll-bar-fill { height: 100%; background: var(--accent); border-radius: 3px; transition: width 220ms ease; }
+
+    .approval-card {
+      margin-top: 8px; background: var(--elevated);
+      border-radius: 12px; padding: 10px 12px;
+    }
+    .approval-btns { display: flex; gap: 8px; margin-top: 8px; }
+    .approval-btns button {
+      flex: 1; height: 36px; border-radius: 18px; font-size: 12px; font-weight: 600; cursor: pointer; border: none;
+    }
+
+    .wa-composer-wrap {
+      background: var(--bg);
+      padding: 6px 10px 10px;
+      display: flex; align-items: flex-end; gap: 8px;
+      flex-shrink: 0;
+    }
+    .wa-input-pill {
+      flex: 1; background: var(--surface);
+      border-radius: 24px; min-height: 46px;
+      padding: 0 8px 0 6px;
+      display: flex; align-items: center; gap: 4px;
+    }
+    .wa-input-pill input {
+      flex: 1; background: none; border: none; outline: none;
+      color: var(--text); font-size: 14px; padding: 10px 4px;
+    }
+    .wa-send-fab {
+      width: 46px; height: 46px; border-radius: 23px;
+      background: var(--accent); color: var(--on-accent);
+      border: none; display: flex; align-items: center; justify-content: center;
+      cursor: pointer; flex-shrink: 0; transition: 150ms ease;
+    }
+    .wa-send-fab:active { transform: scale(0.92); }
+
+    /* Account Cards */
+    .slots-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .slots-list { display: flex; flex-direction: column; gap: 10px; }
+    .slot-card {
+      background: var(--surface);
+      border-radius: 20px; padding: 14px;
+      cursor: pointer; transition: 150ms ease;
+      box-shadow: var(--shadow);
+    }
+    .slot-card:active { transform: scale(0.97); }
+    .slot-avatar {
+      width: 38px; height: 38px; border-radius: 19px;
+      display: flex; align-items: center; justify-content: center;
+      color: #fff; font-weight: 700; font-size: 15px; flex-shrink: 0;
+    }
+
+    /* Settings Grouped List with Tinted Icon Badges */
+    .settings-group { display: flex; flex-direction: column; gap: 8px; }
+    .settings-label { font-size: 12px; font-weight: 600; color: var(--text-2); padding-left: 6px; }
+    .settings-card { background: var(--surface); border-radius: 20px; overflow: hidden; }
+    .settings-row {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 13px 16px; gap: 12px; cursor: pointer;
+    }
+    .settings-row + .settings-row { border-top: 1px solid var(--hairline); }
+    .settings-row:active { background: var(--elevated); }
+    .icon-badge {
+      width: 34px; height: 34px; border-radius: 10px;
+      display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+    }
+    .switch {
+      width: 46px; height: 28px; border-radius: 14px;
+      background: var(--elevated); position: relative; transition: 180ms ease; flex-shrink: 0;
+    }
+    .switch.on { background: var(--accent); }
+    .switch::after {
+      content: ""; position: absolute; top: 3px; left: 3px;
+      width: 22px; height: 22px; border-radius: 11px;
+      background: #fff; transition: 180ms ease;
+    }
+    .switch.on::after { left: 21px; background: var(--on-accent); }
+
+    /* Bottom Sheet & Toast */
+    .sheet-backdrop {
+      position: absolute; inset: 0; background: rgba(0,0,0,0.6);
+      display: none; align-items: flex-end; z-index: 30;
+    }
+    .sheet-backdrop.open { display: flex; }
+    .sheet {
+      width: 100%; background: var(--surface);
+      border-radius: 28px 28px 0 0; padding: 12px 16px 28px;
+      max-height: 80%; overflow-y: auto;
+    }
+    .sheet-handle { width: 36px; height: 4px; border-radius: 2px; background: var(--hairline); margin: 0 auto 14px; }
+
+    .toast {
+      position: absolute; bottom: 88px; left: 50%; transform: translateX(-50%);
+      background: var(--elevated); color: var(--text);
+      padding: 10px 16px; border-radius: 20px; font-size: 12px; font-weight: 600;
+      box-shadow: var(--shadow); z-index: 40; display: none; white-space: nowrap;
+    }
+    .toast.show { display: block; }
+
+    /* WebView + Floating Pill Overlay */
+    .wv-overlay {
+      position: absolute; inset: 0; background: var(--bg);
+      display: none; flex-direction: column; z-index: 25;
+    }
+    .wv-overlay.open { display: flex; }
+    .pill-wrap {
+      position: absolute; right: 12px; top: 52%; transform: translateY(-50%);
+      display: flex; flex-direction: column; align-items: flex-end; gap: 8px;
+    }
+    .pill-btn {
+      background: var(--surface); border: 1px solid var(--hairline);
+      border-radius: 24px; padding: 10px 14px;
+      display: flex; align-items: center; gap: 8px;
+      font-size: 12px; font-weight: 600; cursor: pointer; box-shadow: var(--shadow);
+    }
+    .pill-menu {
+      background: var(--surface); border: 1px solid var(--hairline);
+      border-radius: 18px; padding: 6px; width: 200px;
+      display: none; flex-direction: column; box-shadow: var(--shadow);
+    }
+    .pill-menu.open { display: flex; }
+    .pill-menu button {
+      background: none; border: none; color: var(--text); text-align: left;
+      padding: 11px 12px; border-radius: 12px; font-size: 13px; font-weight: 500; cursor: pointer;
+    }
+    .pill-menu button:hover { background: var(--elevated); }
+
+    .hidden { display: none !important; }
+
+    /* Splash Screen */
+    .splash-overlay {
+      position: absolute; inset: 0; z-index: 50;
+      background: var(--bg);
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      gap: 16px; transition: opacity 350ms ease;
+    }
+    .splash-overlay.hide { opacity: 0; pointer-events: none; }
+    .splash-logo {
+      width: 72px; height: 72px; border-radius: 22px;
+      background: var(--surface);
+      display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 14px;
+      box-shadow: var(--shadow);
+    }
+    .splash-logo span { background: var(--accent); border-radius: 5px; }
+    .splash-bar {
+      width: 120px; height: 3px; border-radius: 2px; background: var(--elevated);
+      overflow: hidden; margin-top: 8px;
+    }
+    .splash-bar-fill {
+      height: 100%; width: 45%; background: var(--accent); border-radius: 2px;
+      animation: splashSlide 1.1s ease-in-out infinite alternate;
+    }
+    @keyframes splashSlide {
+      from { transform: translateX(-20%); }
+      to { transform: translateX(130%); }
+    }
+
+    /* Talk 3-col segmented pills (no horizontal scroll) */
+    .talk-seg-grid {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; width: 100%;
+    }
+    .talk-seg-grid .chip {
+      justify-content: center; padding: 8px 6px; font-size: 12px; width: 100%;
+    }
+
+    /* Compact rows for Monitor & Sesi */
+    .compact-row {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 10px 14px; gap: 10px;
+    }
+    .compact-row + .compact-row { border-top: 1px solid var(--hairline); }
+    .pool-tag {
+      font-family: var(--font-mono); font-size: 11px; font-weight: 600;
+      padding: 3px 8px; border-radius: 8px; background: var(--elevated); color: var(--accent);
+      flex-shrink: 0;
+    }
+  </style>
+</head>
+<body>
+
+  <div class="preview-bar" style="flex-direction:column;gap:6px">
+    <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:6px">
+      <span>Tema:</span>
+      <button class="theme-pill active" data-t="dark-lime">Dark Lime</button>
+      <button class="theme-pill" data-t="midnight-cyan">Midnight Cyan</button>
+      <button class="theme-pill" data-t="obsidian-violet">Obsidian Violet</button>
+      <button class="theme-pill" data-t="emerald-slate">Emerald Slate</button>
+      <button class="theme-pill" data-t="amber-carbon">Amber Carbon</button>
+      <button class="theme-pill" data-t="clean-light">Clean Light</button>
+    </div>
+    <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:6px">
+      <span>Layar:</span>
+      <button class="theme-pill" onclick="replaySplash()">Splash</button>
+      <button class="theme-pill" onclick="jumpPage('accounts')">Akun</button>
+      <button class="theme-pill" onclick="jumpPage('talk','inbox')">Talk (Inbox)</button>
+      <button class="theme-pill" onclick="jumpPage('talk','room')">Talk (Chat)</button>
+      <button class="theme-pill" onclick="jumpPage('monitor')">Monitor</button>
+      <button class="theme-pill" onclick="jumpPage('sessions')">Sesi</button>
+      <button class="theme-pill" onclick="jumpPage('settings')">Atur</button>
+    </div>
+  </div>
+
+  <div class="phone">
+    <!-- Splash Screen -->
+    <div class="splash-overlay" id="splash-overlay">
+      <div class="splash-logo"><span></span><span></span><span></span><span></span></div>
+      <div style="text-align:center">
+        <div class="t-head" style="font-size:18px">Slotra</div>
+        <div class="t-cap" style="margin-top:4px">Semua akun AI dalam satu ruang terisolasi</div>
+      </div>
+      <div class="splash-bar"><div class="splash-bar-fill"></div></div>
+    </div>
+
+    <!-- Realistic Status Bar -->
+    <div class="status-bar" id="status-bar">
+      <span>09:41</span>
+      <div class="status-icons">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M2 22h20V2z"/></svg>
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M12 18c1.1 0 2 .9 2 2s-.9 2-2 2-2-.9-2-2 .9-2 2-2zm-4.9-2.3l1.4 1.4C9.5 16.4 10.7 16 12 16s2.5.4 3.5 1.1l1.4-1.4C15.5 14.6 13.8 14 12 14s-3.5.6-4.9 1.7zm-2.8-2.8l1.4 1.4C7.3 13 9.5 12 12 12s4.7 1 6.3 2.3l1.4-1.4C17.7 11.1 15 10 12 10s-5.7 1.1-7.7 2.9z"/></svg>
+        <svg width="18" height="14" viewBox="0 0 24 14" fill="currentColor"><rect x="1" y="2" width="18" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><rect x="3" y="4" width="13" height="6" rx="1"/><rect x="20" y="5" width="2" height="4" rx="1"/></svg>
+      </div>
+    </div>
+
+    <div class="screen-body" id="screen-body"></div>
+
+    <!-- Bottom Nav -->
+    <nav class="bottom-nav" id="bottom-nav">
+      <button class="nav-btn" data-tab="accounts">
+        <span class="nav-pill"><svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z"/></svg></span>
+        Akun
+      </button>
+      <button class="nav-btn active" data-tab="talk">
+        <span class="nav-pill"><svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z"/></svg></span>
+        Talk
+      </button>
+      <button class="nav-btn" data-tab="monitor">
+        <span class="nav-pill"><svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M3 13h4l3-7 4 12 3-7h4v2h-2.7L14 22l-4-12-1.7 5H3z"/></svg></span>
+        Monitor
+      </button>
+      <button class="nav-btn" data-tab="sessions">
+        <span class="nav-pill"><svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M4 6h16v4H4zm0 8h16v4H4z"/></svg></span>
+        Sesi
+      </button>
+      <button class="nav-btn" data-tab="settings">
+        <span class="nav-pill"><svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M12 15.5A3.5 3.5 0 1 1 12 8.5a3.5 3.5 0 0 1 0 7zm7.4-2.5 1.6 1.2-2 3.4-1.9-.7-1.6.9-.3 2h-4l-.3-2-1.6-.9-1.9.7-2-3.4L7 13v-2L5.4 9.8l2-3.4 1.9.7 1.6-.9.3-2h4l.3 2 1.6.9 1.9-.7 2 3.4-1.6 1.2z"/></svg></span>
+        Atur
+      </button>
+    </nav>
+
+    <div class="toast" id="toast"></div>
+    <div class="sheet-backdrop" id="sheet-backdrop"><div class="sheet" id="sheet-content"></div></div>
+
+    <!-- Mock WebView + Floating Pill -->
+    <div class="wv-overlay" id="wv-overlay">
+      <div class="status-bar"><span id="wv-bar-title">Muse 1</span><span class="t-cap">Terisolasi</span></div>
+      <div style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center;gap:8px;">
+        <div class="wa-avatar" id="wv-badge" style="width:56px;height:56px;border-radius:28px;background:var(--accent);color:var(--on-accent)">M</div>
+        <div class="t-head" id="wv-title">Muse Utama</div>
+        <div class="t-cap" id="wv-url">https://muse.ai</div>
+        <p class="t-cap" style="max-width:250px;margin-top:6px;">Sesi WebView terisolasi (:pool1). Ketuk pill di sebelah kanan untuk kontrol cepat.</p>
+      </div>
+      <div class="pill-wrap">
+        <div class="pill-btn" onclick="document.getElementById('pill-menu').classList.toggle('open')">
+          <span style="width:8px;height:8px;border-radius:4px;background:var(--accent)"></span>
+          <span id="pill-label">Muse Utama</span>
+        </div>
+        <div class="pill-menu" id="pill-menu">
+          <button onclick="showToast('Halaman dimuat ulang')">Muat ulang</button>
+          <button onclick="showToast('Mode Desktop aktif')">Mode desktop: OFF</button>
+          <button onclick="showToast('Exit IP: 103.18.4.2 (SG)')">Cek IP &amp; VPN</button>
+          <button onclick="closeSlotView()">Kembali ke Dashboard</button>
+          <button style="color:var(--err)" onclick="closeSlotView();showToast('RAM dibebaskan, login tetap aman')">Tutup &amp; Bebas RAM</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script>
+const svg = {
+  back: '<svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/></svg>',
+  search: '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>',
+  plus: '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6z"/></svg>',
+  send: '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M2.01 21 23 12 2.01 3 2 10l15 2-15 2z"/></svg>',
+  dcheck: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M18 7l-1.41-1.41-6.34 6.34 1.41 1.41L18 7zm4.24-1.41L11.66 16.17 7.48 12l-1.41 1.41L11.66 19l12-12-1.42-1.41zM.41 13.41L6 19l1.41-1.41L1.83 12 .41 13.41z"/></svg>',
+  globe: '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 17.93c-3.95-.49-7-3.85-7-7.93 0-.62.08-1.21.21-1.79L9 15v1c0 1.1.9 2 2 2v1.93zm6.9-2.54c-.26-.81-1-1.39-1.9-1.39h-1v-3c0-.55-.45-1-1-1H8v-2h2c.55 0 1-.45 1-1V7h2c1.1 0 2-.9 2-2v-.41c2.93 1.19 5 4.06 5 7.41 0 2.08-.8 3.97-2.1 5.39z"/></svg>',
+  chev: '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M10 6 8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z"/></svg>',
+  dots: '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M12 8a2 2 0 1 0 0-4 2 2 0 0 0 0 4zm0 2a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm0 6a2 2 0 1 0 0 4 2 2 0 0 0 0-4z"/></svg>',
+  broadcast: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M12 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM6.34 6.34 4.93 4.93A9.96 9.96 0 0 0 2 12c0 2.76 1.12 5.26 2.93 7.07l1.41-1.41A7.96 7.96 0 0 1 4 12c0-2.21.89-4.21 2.34-5.66zm12.73-1.41-1.41 1.41A7.96 7.96 0 0 1 20 12c0 2.21-.89 4.21-2.34 5.66l1.41 1.41A9.96 9.96 0 0 0 22 12c0-2.76-1.12-5.26-2.93-7.07z"/></svg>',
+  key: '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M12.65 10A5.99 5.99 0 0 0 7 6c-3.31 0-6 2.69-6 6s2.69 6 6 6a5.99 5.99 0 0 0 5.65-4H17v4h4v-4h2v-4H12.65zM7 14c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z"/></svg>',
+  power: '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M13 3h-2v10h2V3zm4.83 2.17-1.42 1.42A6.92 6.92 0 0 1 19 12c0 3.87-3.13 7-7 7s-7-3.13-7-7c0-2.19 1.01-4.14 2.58-5.42L6.17 5.17A8.93 8.93 0 0 0 3 12a9 9 0 0 0 18 0c0-2.74-1.23-5.18-3.17-6.83z"/></svg>'
+};
+
+const state = {
+  tab: 'talk',
+  talkView: 'inbox', // 'inbox' | 'room' | 'stok' | 'tim'
+  activeRoom: 'utama',
+  monitorFilter: 'all',
+  provider: 'muse',
+  layout: 'grid',
+  keepAlive: false,
+  rooms: [
+    { id: 'utama', name: 'Ruang Utama', tag: '#utama', color: '#059669', unread: 0, lastTime: '09:05', members: 'Owner, Muse-1, Muse-2' },
+    { id: 'konten', name: 'Divisi Konten', tag: '#konten', color: '#4F46E5', unread: 2, lastTime: '08:40', members: 'Owner, Muse-1' },
+    { id: 'teknis', name: 'Divisi Teknis', tag: '#teknis', color: '#0891B2', unread: 0, lastTime: 'Kemarin', members: 'Owner, Muse-2' }
+  ],
+  messages: [
+    { id: 1, room: 'utama', sender: 'Muse-1', out: false, text: 'Pagi bos! Draft 5 artikel teknologi sudah selesai direview.', time: '09:01' },
+    { id: 2, room: 'utama', sender: 'Owner', out: true, text: '@Muse-1 mantap, sekalian kirim kartu approval publikasinya ya.', time: '09:02' },
+    { id: 3, room: 'utama', sender: 'Muse-1', out: false, text: 'Siap, mohon izin untuk terbitkan ke blog utama:', time: '09:03', approval: { status: 'pending' } },
+    { id: 4, room: 'utama', sender: 'Muse-2', out: false, text: 'Fokus konten besok enaknya bahas topik mana?', time: '09:05', poll: { options: ['Tutorial AI Lokal', 'Review Cloud Gratis'], votes: [3, 1] } },
+    { id: 5, room: 'konten', sender: 'Muse-1', out: false, text: 'Stok konten minggu ini aman, tinggal 2 artikel menunggu ACC.', time: '08:40' },
+    { id: 6, room: 'teknis', sender: 'Muse-2', out: false, text: 'Worker Cloudflare D1 berjalan normal, latensi 42ms.', time: 'Kemarin' }
+  ],
+  stok: [
+    { id: 's1', title: 'Panduan Cloudflare D1 Gratis', status: 'Menunggu ACC', note: 'Sudah lolos cek fakta' },
+    { id: 's2', title: 'Cara Isolasi Multi-Akun AI', status: 'Tayang', note: 'Tayang di blog utama' }
+  ],
+  members: [
+    { name: 'Owner', role: 'Admin', divisi: 'Pimpinan', status: 'Online di aplikasi', seen: 'Baru saja', color: '#4F46E5' },
+    { name: 'Muse-1', role: 'Agent', divisi: 'Konten', status: 'Menyusun draft artikel', seen: '1 menit lalu', color: '#059669' },
+    { name: 'Muse-2', role: 'Agent', divisi: 'Riset', status: 'Mengecek tren harian', seen: '3 menit lalu', color: '#D97706' }
+  ],
+  slots: [
+    { id: 'muse_1', provider: 'muse', name: 'Muse Utama', live: true, proxy: 'HTTP 103.18.4.2:8080', color: '#4F46E5' },
+    { id: 'muse_2', provider: 'muse', name: 'Muse Riset', live: false, proxy: 'Tanpa proxy', color: '#059669' },
+    { id: 'claude_1', provider: 'claude', name: 'Claude Coding', live: true, proxy: 'SOCKS5 SG', color: '#0891B2' },
+    { id: 'gemini_1', provider: 'gemini', name: 'Gemini Pro', live: false, proxy: 'Tanpa proxy', color: '#D97706' },
+    { id: 'chatgpt_1', provider: 'chatgpt', name: 'ChatGPT Plus', live: false, proxy: 'Tanpa proxy', color: '#7C3AED' }
+  ]
+};
+
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(window.__tt);
+  window.__tt = setTimeout(() => el.classList.remove('show'), 2200);
+}
+
+function fmtMentions(t) {
+  return t.replace(/@([A-Za-z0-9_-]+)/g, '<span class="mention">@$1</span>');
+}
+
+function render() {
+  const body = document.getElementById('screen-body');
+  const nav = document.getElementById('bottom-nav');
+  const sbar = document.getElementById('status-bar');
+  document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === state.tab));
+
+  // Hide bottom nav inside active WhatsApp chat room for authentic full-screen chat feel
+  const inChatRoom = state.tab === 'talk' && state.talkView === 'room';
+  nav.classList.toggle('hidden', inChatRoom);
+  sbar.classList.toggle('bg-canvas', !inChatRoom);
+
+  if (state.tab === 'talk') renderTalk(body);
+  else if (state.tab === 'accounts') renderAccounts(body);
+  else if (state.tab === 'monitor') renderMonitor(body);
+  else if (state.tab === 'sessions') renderSessions(body);
+  else renderSettings(body);
+}
+
+function renderTalk(root) {
+  if (state.talkView === 'room') {
+    const room = state.rooms.find(r => r.id === state.activeRoom) || state.rooms[0];
+    const msgs = state.messages.filter(m => m.room === room.id);
+    let html = `
+      <div class="wa-chat-header">
+        <button class="icon-btn" onclick="state.talkView='inbox';render()" aria-label="Kembali">${svg.back}</button>
+        <div class="wa-avatar" style="width:38px;height:38px;font-size:15px;background:${room.color}">#</div>
+        <div style="flex:1;min-width:0;padding-left:6px;cursor:pointer" onclick="state.talkView='tim';render()">
+          <div class="t-head" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${room.name}</div>
+          <div class="t-cap" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${room.members}</div>
+        </div>
+        <button class="icon-btn" onclick="showToast('Sinkronisasi rev 14 selesai')" aria-label="Refresh">${svg.dots}</button>
+      </div>
+      <div class="wa-feed" id="wa-feed">
+        <div class="date-pill">Hari ini</div>`;
+
+    msgs.forEach((m, i) => {
+      const prev = msgs[i - 1];
+      const sameSender = prev && prev.sender === m.sender && prev.out === m.out;
+      const color = state.members.find(x => x.name === m.sender)?.color || '#059669';
+      let inner = '';
+      if (!m.out && !sameSender) inner += `<div class="bubble-sender">${m.sender}</div>`;
+      if (m.text) inner += `<div>${fmtMentions(m.text)}</div>`;
+      if (m.poll) {
+        const total = Math.max(1, m.poll.votes.reduce((a,b)=>a+b, 0));
+        m.poll.options.forEach((opt, idx) => {
+          const pct = Math.round((m.poll.votes[idx] / total) * 100);
+          inner += `
+            <div class="poll-card-opt" onclick="votePoll(${m.id},${idx})">
+              <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:500">
+                <span>${opt}</span><span style="color:var(--accent)">${m.poll.votes[idx]} (${pct}%)</span>
+              </div>
+              <div class="poll-bar-bg"><div class="poll-bar-fill" style="width:${pct}%"></div></div>
+            </div>`;
+        });
+      }
+      if (m.approval) {
+        const st = m.approval.status;
+        const stCol = st === 'approved' ? 'var(--ok)' : st === 'rejected' ? 'var(--err)' : 'var(--warn)';
+        inner += `
+          <div class="approval-card">
+            <div style="font-size:12px;font-weight:600;color:${stCol}">Status Approval: ${st.toUpperCase()}</div>
+            ${st === 'pending' ? `
+              <div class="approval-btns">
+                <button style="background:transparent;border:1px solid var(--err);color:var(--err)" onclick="decideApproval(${m.id},'rejected')">Tolak</button>
+                <button style="background:var(--accent);color:var(--on-accent)" onclick="decideApproval(${m.id},'approved')">Setujui</button>
+              </div>` : ''}
+          </div>`;
+      }
+      inner += `<div class="bubble-meta"><span>${m.time}</span>${m.out ? `<span style="color:var(--accent)">${svg.dcheck}</span>` : ''}</div>`;
+
+      html += `
+        <div class="msg-row ${m.out ? 'out' : 'in'}" style="margin-top:${sameSender ? '0px' : '6px'}">
+          ${!m.out ? (sameSender ? `<div style="width:28px"></div>` : `<div class="wa-avatar" style="width:28px;height:28px;font-size:11px;background:${color}">${m.sender[0]}</div>`) : ''}
+          <div class="bubble ${m.out ? 'out' : 'in'} ${sameSender ? 'cont' : ''}">${inner}</div>
+        </div>`;
+    });
+
+    html += `</div>
+      <div class="hidden" id="mention-strip" style="padding:6px 12px;display:flex;gap:6px;flex-wrap:wrap;">
+        ${state.members.map(m => `<button class="chip" onclick="insertMention('${m.name}')">@${m.name}</button>`).join('')}
+      </div>
+      <div class="wa-composer-wrap">
+        <div class="wa-input-pill">
+          <button class="icon-btn" style="width:38px;height:38px" onclick="openTalkAttach()">${svg.plus}</button>
+          <input id="wa-input" placeholder="Ketik pesan..." oninput="onWaInput(this.value)" onkeydown="if(event.key==='Enter')sendWaMsg()">
+        </div>
+        <button class="wa-send-fab" onclick="sendWaMsg()" aria-label="Kirim">${svg.send}</button>
+      </div>`;
+    root.innerHTML = html;
+    const feed = document.getElementById('wa-feed');
+    if (feed) feed.scrollTop = feed.scrollHeight;
+    return;
+  }
+
+  // Talk Inbox / Stok / Tim Hub
+  let html = `
+    <div class="wa-inbox-header">
+      <div style="display:flex;align-items:center;justify-content:space-between">
+        <div class="t-title">Muse Talk</div>
+        <span class="t-cap" style="color:var(--ok)">Tersambung · D1</span>
+      </div>
+      <div class="search-box">
+        ${svg.search}
+        <input placeholder="Cari pesan, ruang, atau stok..." readonly>
+      </div>
+      <div class="talk-seg-grid">
+        <button class="chip ${state.talkView==='inbox'?'active':''}" onclick="state.talkView='inbox';render()">Obrolan (${state.rooms.length})</button>
+        <button class="chip ${state.talkView==='stok'?'active':''}" onclick="state.talkView='stok';render()">Stok (${state.stok.length})</button>
+        <button class="chip ${state.talkView==='tim'?'active':''}" onclick="state.talkView='tim';render()">Tim (${state.members.length})</button>
+      </div>
+    </div>`;
+
+  if (state.talkView === 'inbox') {
+    state.rooms.forEach(r => {
+      const roomMsgs = state.messages.filter(m => m.room === r.id);
+      const last = roomMsgs[roomMsgs.length - 1];
+      html += `
+        <div class="wa-room-row" onclick="openRoom('${r.id}')">
+          <div class="wa-avatar" style="background:${r.color}">#</div>
+          <div style="flex:1;min-width:0">
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <span class="t-head">${r.name}</span>
+              <span class="t-cap" style="color:${r.unread?'var(--accent)':'var(--text-3)'}">${last ? last.time : r.lastTime}</span>
+            </div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-top:3px;gap:8px">
+              <span class="t-cap" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${last ? `${last.sender}: ${last.text}` : 'Belum ada pesan'}</span>
+              ${r.unread ? `<span class="unread-badge">${r.unread}</span>` : ''}
+            </div>
+          </div>
+        </div>`;
+    });
+  } else if (state.talkView === 'stok') {
+    html += `<div class="page-pad" style="padding-top:4px">`;
+    state.stok.forEach(s => {
+      const isLive = s.status === 'Tayang';
+      html += `
+        <div class="tonal-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+            <div class="t-head">${s.title}</div>
+            <span class="t-cap" style="color:${isLive?'var(--ok)':'var(--warn)'};background:var(--elevated);padding:4px 10px;border-radius:12px">${s.status}</span>
+          </div>
+          <div class="t-cap" style="margin-top:6px">${s.note}</div>
+          <button class="btn-soft" style="margin-top:12px" onclick="toggleStok('${s.id}')">Ubah Status</button>
+        </div>`;
+    });
+    html += `</div>`;
+  } else {
+    html += `<div class="page-pad" style="padding-top:4px">`;
+    state.members.forEach(m => {
+      html += `
+        <div class="tonal-card" style="display:flex;align-items:center;gap:14px">
+          <div class="wa-avatar" style="width:44px;height:44px;background:${m.color}">${m.name[0]}</div>
+          <div style="flex:1">
+            <div style="display:flex;justify-content:space-between">
+              <span class="t-head">${m.name}</span>
+              <span class="t-cap" style="color:var(--accent)">${m.role} · ${m.divisi}</span>
+            </div>
+            <div class="t-body" style="margin-top:2px">${m.status}</div>
+            <div class="t-cap" style="margin-top:2px">Terakhir cek: ${m.seen}</div>
+          </div>
+        </div>`;
+    });
+    html += `</div>`;
+  }
+  root.innerHTML = html;
+}
+
+function renderAccounts(root) {
+  const list = state.slots.filter(s => s.provider === state.provider);
+  const prov = state.provider.charAt(0).toUpperCase() + state.provider.slice(1);
+  let html = `
+    <div class="page-pad">
+      <div style="display:flex;align-items:center;justify-content:space-between">
+        <div class="t-title">Slotra</div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <button class="btn-soft" onclick="openBroadcastSheet()">${svg.broadcast} Broadcast</button>
+          <button class="btn-soft" style="background:var(--surface);color:var(--text)" onclick="state.layout=state.layout==='grid'?'list':'grid';render()">${state.layout==='grid'?'List':'Grid'}</button>
+        </div>
+      </div>
+      <div class="chip-strip">
+        ${['muse','claude','gemini','chatgpt'].map(p =>
+          `<button class="chip ${state.provider===p?'active':''}" onclick="state.provider='${p}';render()">${p.charAt(0).toUpperCase()+p.slice(1)}</button>`
+        ).join('')}
+      </div>
+      <div class="t-cap">${prov} · ${list.filter(x=>x.live).length} sesi aktif di memori</div>
+      <div class="${state.layout==='grid'?'slots-grid':'slots-list'}">
+        ${list.map(s => `
+          <div class="slot-card" onclick="openSlotView('${s.id}')">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+              <div style="display:flex;align-items:center;gap:10px;min-width:0">
+                <div class="slot-avatar" style="background:${s.color}">${s.name[0]}</div>
+                <div class="t-head" style="font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${s.name}</div>
+              </div>
+              <button class="icon-btn" style="width:30px;height:30px" onclick="event.stopPropagation();openSlotMenu('${s.id}')">${svg.dots}</button>
+            </div>
+            <div class="t-cap" style="display:flex;align-items:center;gap:6px;margin-top:12px">
+              <span style="width:8px;height:8px;border-radius:4px;background:${s.live?'var(--ok)':'var(--text-3)'}"></span>
+              ${s.live?'Aktif':'Siap'}
+            </div>
+            <div class="t-cap" style="display:flex;align-items:center;gap:5px;margin-top:4px">
+              ${svg.globe}
+              <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${s.proxy}</span>
+            </div>
+          </div>`).join('')}
+      </div>
+      <button class="btn-soft" style="height:48px;width:100%;border-radius:24px" onclick="addMockSlot()">+ Tambah akun ${prov}</button>
+    </div>`;
+  root.innerHTML = html;
+}
+
+function renderMonitor(root) {
+  const liveCount = state.slots.filter(s => s.live).length;
+  const filtered = state.monitorFilter === 'all'
+    ? state.slots
+    : state.slots.filter(s => s.provider === state.monitorFilter);
+
+  root.innerHTML = `
+    <div class="page-pad" style="gap:12px">
+      <div>
+        <div class="t-title">Monitor</div>
+        <div class="t-cap" style="margin-top:2px">Status slot &amp; perkiraan pemakaian.</div>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+        <div class="tonal-card" style="padding:12px 14px">
+          <div class="t-cap">Total Akun</div>
+          <div class="t-num" style="margin-top:4px;font-size:24px">${state.slots.length}</div>
+        </div>
+        <div class="tonal-card" style="padding:12px 14px">
+          <div class="t-cap">Proses Hidup</div>
+          <div class="t-num" style="margin-top:4px;font-size:24px;color:var(--ok)">${liveCount}<span style="font-size:14px;color:var(--text-3)"> / 6</span></div>
+        </div>
+      </div>
+      <div class="chip-strip">
+        ${[['all','Semua'],['muse','Muse'],['claude','Claude'],['gemini','Gemini'],['chatgpt','ChatGPT']].map(([k, lbl]) =>
+          `<button class="chip ${state.monitorFilter===k?'active':''}" style="padding:6px 12px;font-size:12px" onclick="state.monitorFilter='${k}';render()">${lbl}</button>`
+        ).join('')}
+      </div>
+      <div class="settings-card">
+        ${filtered.map(s => `
+          <div class="compact-row">
+            <div style="display:flex;align-items:center;gap:10px;min-width:0">
+              <div class="slot-avatar" style="width:28px;height:28px;font-size:12px;background:${s.color}">${s.name[0]}</div>
+              <div style="min-width:0">
+                <div class="t-body" style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${s.name}</div>
+                <div class="t-cap" style="font-size:11px">${s.provider.toUpperCase()} · Perkiraan Pro</div>
+              </div>
+            </div>
+            <div style="text-align:right;flex-shrink:0">
+              <div style="font-family:var(--font-mono);font-size:12px;font-weight:700;color:${s.live?'var(--ok)':'var(--text-2)'}">24%</div>
+              <div class="t-cap" style="font-size:10.5px">${s.live?'Aktif':'Siap'}</div>
+            </div>
+          </div>`).join('')}
+      </div>
+      <div class="t-cap" style="padding-left:4px">Log Unduhan Terbaru</div>
+      <div class="settings-card">
+        <div class="compact-row">
+          <div style="min-width:0">
+            <div class="t-body" style="font-weight:500">diagram-arsitektur.png</div>
+            <div class="t-cap" style="font-size:11px">muse_1 · 412.4 KB</div>
+          </div>
+          <span class="t-cap" style="font-family:var(--font-mono);color:var(--ok)">OK 10:42</span>
+        </div>
+      </div>
+    </div>`;
+}
+
+function renderSessions(root) {
+  const live = state.slots.filter(s => s.live);
+  root.innerHTML = `
+    <div class="page-pad" style="gap:12px">
+      <div>
+        <div class="t-title">Sesi RAM</div>
+        <div class="t-cap" style="margin-top:2px">Menutup proses RAM tidak menghapus cookie login.</div>
+      </div>
+      ${live.length ? `<button class="btn-primary" style="height:44px" onclick="state.slots.forEach(s=>s.live=false);render();showToast('Semua proses RAM ditutup')">Tutup Semua Sesi (${live.length})</button>` : ''}
+      ${live.length ? `
+        <div class="settings-card">
+          ${live.map((s, idx) => `
+            <div class="compact-row">
+              <div style="display:flex;align-items:center;gap:10px;min-width:0">
+                <div class="slot-avatar" style="width:30px;height:30px;font-size:12px;background:${s.color}">${s.name[0]}</div>
+                <div style="min-width:0">
+                  <div class="t-body" style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${s.name}</div>
+                  <div class="t-cap" style="font-size:11px">${s.provider.toUpperCase()} · Aktif di RAM</div>
+                </div>
+              </div>
+              <button class="btn-soft" style="height:32px;padding:0 12px;font-size:12px" onclick="freeSlot('${s.id}')">Bebaskan</button>
+            </div>`).join('')}
+        </div>` : `<div class="tonal-card t-cap">Belum ada proses WebView yang aktif di memori.</div>`}
+    </div>`;
+}
+
+function renderSettings(root) {
+  root.innerHTML = `
+    <div class="page-pad">
+      <div class="t-title">Pengaturan</div>
+
+      <div class="settings-group">
+        <div class="settings-label">Tampilan</div>
+        <div class="settings-card" style="padding:14px">
+          <div class="t-body" style="font-weight:500;margin-bottom:10px">Tema Warna (6 Gratis)</div>
+          <div class="chip-strip">
+            ${['dark-lime','midnight-cyan','obsidian-violet','emerald-slate','amber-carbon','clean-light'].map(t =>
+              `<button class="chip ${document.documentElement.dataset.theme===t?'active':''}" onclick="setTheme('${t}')">${t.replace('-',' ')}</button>`
+            ).join('')}
+          </div>
+        </div>
+      </div>
+
+      <div class="settings-group">
+        <div class="settings-label">Jaringan &amp; Kolaborasi</div>
+        <div class="settings-card">
+          <div class="settings-row" onclick="showToast('Proxy Global + Auto-Select Negara')">
+            <div style="display:flex;align-items:center;gap:12px">
+              <div class="icon-badge" style="background:rgba(34,211,238,0.14);color:#22D3EE">${svg.globe}</div>
+              <div><div class="t-body" style="font-weight:500">Proxy Global &amp; Cek IP</div><div class="t-cap">Tanpa Proxy · VPN OFF</div></div>
+            </div>
+            ${svg.chev}
+          </div>
+          <div class="settings-row" onclick="showToast('Tersambung: muse-talk-workspace.mhazrla.workers.dev')">
+            <div style="display:flex;align-items:center;gap:12px">
+              <div class="icon-badge" style="background:var(--accent-soft);color:var(--accent)">#</div>
+              <div><div class="t-body" style="font-weight:500">Muse Talk (Cloudflare D1)</div><div class="t-cap">Worker aktif · rev 14</div></div>
+            </div>
+            ${svg.chev}
+          </div>
+        </div>
+      </div>
+
+      <div class="settings-group">
+        <div class="settings-label">Keamanan &amp; Daya</div>
+        <div class="settings-card">
+          <div class="settings-row" onclick="state.keepAlive=!state.keepAlive;render();showToast(state.keepAlive?'Keep-Alive aktif':'Keep-Alive nonaktif')">
+            <div style="display:flex;align-items:center;gap:12px">
+              <div class="icon-badge" style="background:rgba(34,197,94,0.14);color:#22C55E">${svg.power}</div>
+              <div><div class="t-body" style="font-weight:500">Jaga Sesi Tetap Hidup</div><div class="t-cap">Foreground service opsional</div></div>
+            </div>
+            <div class="switch ${state.keepAlive?'on':''}"></div>
+          </div>
+          <div class="settings-row" onclick="showToast('Brankas API Key (AES-256-GCM)')">
+            <div style="display:flex;align-items:center;gap:12px">
+              <div class="icon-badge" style="background:rgba(245,158,11,0.14);color:#F59E0B">${svg.key}</div>
+              <div><div class="t-body" style="font-weight:500">Bank API Key</div><div class="t-cap">Terenkripsi lokal (Android Keystore)</div></div>
+            </div>
+            ${svg.chev}
+          </div>
+        </div>
+      </div>
+
+      <div class="settings-group">
+        <div class="settings-label">Aplikasi</div>
+        <div class="settings-card">
+          <div class="settings-row" onclick="showToast('Versi 1.1.0 sudah terbaru (SHA-256)')">
+            <div><div class="t-body" style="font-weight:500">Cek Update (v1.1.0)</div><div class="t-cap">GitHub Releases · Verifikasi SHA-256</div></div>
+            ${svg.chev}
+          </div>
+        </div>
+      </div>
+    </div>`;
+}
+
+/* Interactive handlers */
+function jumpPage(tab, talkView) {
+  state.tab = tab;
+  if (talkView) state.talkView = talkView;
+  render();
+}
+function setTheme(t) {
+  document.documentElement.dataset.theme = t;
+  document.querySelectorAll('.theme-pill').forEach(b => b.classList.toggle('active', b.dataset.t === t));
+  render();
+}
+function openRoom(id) {
+  state.activeRoom = id;
+  const r = state.rooms.find(x => x.id === id);
+  if (r) r.unread = 0;
+  state.talkView = 'room';
+  render();
+}
+function onWaInput(v) {
+  const s = document.getElementById('mention-strip');
+  if (!s) return;
+  s.classList.toggle('hidden', !v.split(' ').pop().startsWith('@'));
+}
+function insertMention(name) {
+  const inp = document.getElementById('wa-input');
+  const parts = inp.value.split(' ');
+  parts.pop();
+  inp.value = [...parts, '@' + name].join(' ') + ' ';
+  onWaInput(inp.value);
+  inp.focus();
+}
+function sendWaMsg() {
+  const inp = document.getElementById('wa-input');
+  const txt = (inp?.value || '').trim();
+  if (!txt) return;
+  const now = new Date();
+  const hhmm = String(now.getHours()).padStart(2,'0') + ':' + String(now.getMinutes()).padStart(2,'0');
+  state.messages.push({ id: Date.now(), room: state.activeRoom, sender: 'Owner', out: true, text: txt, time: hhmm });
+  render();
+}
+function votePoll(id, idx) {
+  const m = state.messages.find(x => x.id === id);
+  if (m?.poll) { m.poll.votes[idx]++; render(); showToast('Suara tercatat'); }
+}
+function decideApproval(id, dec) {
+  const m = state.messages.find(x => x.id === id);
+  if (m?.approval) { m.approval.status = dec; render(); showToast(dec === 'approved' ? 'Disetujui' : 'Ditolak'); }
+}
+function toggleStok(id) {
+  const s = state.stok.find(x => x.id === id);
+  if (s) { s.status = s.status === 'Tayang' ? 'Menunggu ACC' : 'Tayang'; render(); }
+}
+function freeSlot(id) {
+  const s = state.slots.find(x => x.id === id);
+  if (s) { s.live = false; render(); showToast('RAM dibebaskan, sesi login tetap aman'); }
+}
+function addMockSlot() {
+  const c = state.slots.filter(s => s.provider === state.provider).length;
+  if (c >= 10) return showToast('Maksimal 10 slot per AI');
+  state.slots.push({ id: state.provider + '_' + (c+1), provider: state.provider, name: state.provider.toUpperCase() + ' ' + (c+1), live: true, proxy: 'Tanpa proxy', color: '#0891B2' });
+  render();
+}
+function openSheet(html) {
+  document.getElementById('sheet-content').innerHTML = `<div class="sheet-handle"></div>${html}`;
+  document.getElementById('sheet-backdrop').classList.add('open');
+}
+function closeSheet() { document.getElementById('sheet-backdrop').classList.remove('open'); }
+document.getElementById('sheet-backdrop').addEventListener('click', e => { if (e.target.id === 'sheet-backdrop') closeSheet(); });
+
+function openTalkAttach() {
+  openSheet(`
+    <div class="t-head" style="margin-bottom:12px">Kirim Kartu ke #${state.activeRoom}</div>
+    <div class="settings-card">
+      <div class="settings-row" onclick="addSamplePoll()"><div><div class="t-body" style="font-weight:500">Buat Polling</div><div class="t-cap">Kumpulkan suara anggota tim</div></div>${svg.chev}</div>
+      <div class="settings-row" onclick="addSampleApproval()"><div><div class="t-body" style="font-weight:500">Minta Approval Izin</div><div class="t-cap">Kartu Setujui / Tolak untuk admin</div></div>${svg.chev}</div>
+    </div>`);
+}
+function addSamplePoll() {
+  state.messages.push({ id: Date.now(), room: state.activeRoom, sender: 'Owner', out: true, text: 'Pilih jadwal rilis:', time: '11:35', poll: { options: ['Hari ini 17:00', 'Besok 09:00'], votes: [1, 0] } });
+  closeSheet(); render();
+}
+function addSampleApproval() {
+  state.messages.push({ id: Date.now(), room: state.activeRoom, sender: 'Muse-1', out: false, text: 'Izin deploy worker terbaru:', time: '11:36', approval: { status: 'pending' } });
+  closeSheet(); render();
+}
+function openSlotMenu(id) {
+  const s = state.slots.find(x => x.id === id);
+  if (!s) return;
+  openSheet(`
+    <div style="display:flex;align-items:center;gap:12px;margin-bottom:14px">
+      <div class="slot-avatar" style="background:${s.color}">${s.name[0]}</div>
+      <div><div class="t-head">${s.name}</div><div class="t-cap">${s.proxy}</div></div>
+    </div>
+    <div class="settings-card">
+      <div class="settings-row" onclick="closeSheet();showToast('Ubah nama slot')"><div>Ubah nama</div>${svg.chev}</div>
+      <div class="settings-row" onclick="closeSheet();showToast('Atur Proxy Slot + Auto-Select')"><div>Atur Proxy Slot</div>${svg.chev}</div>
+      <div class="settings-row" onclick="freeSlot('${s.id}');closeSheet()"><div>Tutup proses (bebaskan RAM)</div>${svg.chev}</div>
+      <div class="settings-row" style="color:var(--err)" onclick="closeSheet();showToast('Konfirmasi reset slot')"><div>Reset data slot</div></div>
+    </div>`);
+}
+function openBroadcastSheet() {
+  openSheet(`
+    <div class="t-head" style="margin-bottom:4px">Broadcast Mode Bantu</div>
+    <div class="t-cap" style="margin-bottom:12px">Aplikasi mengisi prompt otomatis ke tiap slot, Anda tinggal tekan Kirim.</div>
+    <div class="chip-strip" style="margin-bottom:14px">
+      <button class="chip active">Cek Tugas</button><button class="chip">Ringkas</button><button class="chip">Cek Stok</button>
+    </div>
+    <button class="btn-primary" onclick="closeSheet();showToast('Membuka slot terpilih...')">Mulai Broadcast (2 Slot)</button>`);
+}
+function openSlotView(id) {
+  const s = state.slots.find(x => x.id === id);
+  if (!s) return;
+  s.live = true;
+  document.getElementById('wv-bar-title').textContent = s.name;
+  document.getElementById('wv-badge').textContent = s.name[0];
+  document.getElementById('wv-badge').style.background = s.color;
+  document.getElementById('wv-title').textContent = s.name;
+  document.getElementById('pill-label').textContent = s.name;
+  document.getElementById('pill-menu').classList.remove('open');
+  document.getElementById('wv-overlay').classList.add('open');
+  render();
+}
+function closeSlotView() { document.getElementById('wv-overlay').classList.remove('open'); }
+
+document.querySelectorAll('.nav-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    state.tab = btn.dataset.tab;
+    if (state.tab === 'talk' && state.talkView === 'room') state.talkView = 'inbox';
+    render();
+  });
+});
+document.querySelectorAll('.theme-pill').forEach(btn => {
+  btn.addEventListener('click', () => setTheme(btn.dataset.t));
+});
+
+function replaySplash() {
+  const el = document.getElementById('splash-overlay');
+  el.classList.remove('hide');
+  clearTimeout(window.__sp);
+  window.__sp = setTimeout(() => el.classList.add('hide'), 1400);
+}
+
+render();
+replaySplash();
+</script>
+</body>
+</html>

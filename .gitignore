@@ -8,3 +8,5 @@ app/build/
 *.keystore
 keystore.properties
 .DS_Store
+node_modules/
+.wrangler/

@@ -61,7 +61,7 @@ class KeepAliveService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_fg)
-            .setContentTitle("Multi-AI Workspace")
+            .setContentTitle("Slotra")
             .setContentText("Keep-Alive aktif untuk menjaga sesi slot")
             .setOngoing(true)
             .setSilent(true)

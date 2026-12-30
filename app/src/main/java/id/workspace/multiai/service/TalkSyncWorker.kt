@@ -70,7 +70,7 @@ class TalkSyncWorker(
 
         val notif = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_fg)
-            .setContentTitle("Muse Talk · $sender")
+            .setContentTitle("Slotra Talk · $sender")
             .setContentText(body.ifBlank { "Pesan baru di Muse Talk" })
             .setAutoCancel(true)
             .setContentIntent(pi)

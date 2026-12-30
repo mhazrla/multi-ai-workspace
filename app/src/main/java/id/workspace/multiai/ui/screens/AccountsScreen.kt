@@ -117,13 +117,20 @@ fun AccountsScreen(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                text = "Multi-AI Workspace",
+                text = "Slotra",
                 style = MaterialTheme.typography.titleLarge,
                 color = MaterialTheme.colorScheme.onBackground
             )
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = onOpenBroadcast) {
-                    Text(Strings.broadcastTitle(lang))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(
+                    onClick = onOpenBroadcast,
+                    shape = RoundedCornerShape(20.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.height(36.dp)
+                ) {
+                    Icon(AppIcons.Broadcast, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(Strings.broadcastTitle(lang), style = MaterialTheme.typography.labelMedium)
                 }
                 IconButton(onClick = onToggleLayout) {
                     Icon(
@@ -214,8 +221,41 @@ fun AccountsScreen(
 
     sheetSlot?.let { target ->
         val lease = liveMap[target.slotId]
+        val providerName = AiProvider.fromId(target.providerId).displayName
+        val avatarBg = AvatarColors[target.avatarColorIndex % AvatarColors.size]
         ModalBottomSheet(onDismissRequest = { sheetSlot = null }) {
             Column(modifier = Modifier.padding(bottom = 24.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(avatarBg)
+                    ) {
+                        Text(
+                            text = target.name.firstOrNull()?.uppercaseChar()?.toString() ?: "?",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column {
+                        Text(target.name, style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "$providerName · Slot ${target.index}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                androidx.compose.material3.HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outline,
+                    modifier = Modifier.padding(vertical = 8.dp)
+                )
                 ListItem(
                     headlineContent = { Text(Strings.rename(lang)) },
                     leadingContent = { Icon(AppIcons.Account, contentDescription = null) },
@@ -411,14 +451,23 @@ private fun SlotCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            Spacer(Modifier.height(2.dp))
-            Text(
-                text = proxyLabel,
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Spacer(Modifier.height(4.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = AppIcons.Globe,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(13.dp)
+                )
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    text = proxyLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }

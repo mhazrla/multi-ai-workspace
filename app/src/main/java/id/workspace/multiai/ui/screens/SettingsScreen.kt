@@ -1,8 +1,10 @@
 package id.workspace.multiai.ui.screens
 
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Spacer
@@ -11,14 +13,18 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -28,12 +34,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import id.workspace.multiai.core.SecureVault
-import id.workspace.multiai.core.TalkClient
-import id.workspace.multiai.core.TalkServerConfig
-import kotlinx.coroutines.launch
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import id.workspace.multiai.BuildConfig
 import id.workspace.multiai.core.AppLanguage
@@ -42,10 +45,15 @@ import id.workspace.multiai.core.AppThemeId
 import id.workspace.multiai.core.IpCheckResult
 import id.workspace.multiai.core.LayoutMode
 import id.workspace.multiai.core.ProxyConfig
+import id.workspace.multiai.core.SecureVault
 import id.workspace.multiai.core.Strings
+import id.workspace.multiai.core.TalkClient
+import id.workspace.multiai.core.TalkServerConfig
 import id.workspace.multiai.core.UpdateManifest
 import id.workspace.multiai.core.WebViewStatus
+import id.workspace.multiai.ui.components.AppIcons
 import id.workspace.multiai.ui.components.ProxyConfigDialog
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -83,193 +91,196 @@ fun SettingsScreen(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(vertical = 12.dp)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Text(
             text = Strings.tabSettings(lang),
             style = MaterialTheme.typography.titleLarge,
-            color = MaterialTheme.colorScheme.onBackground,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+            color = MaterialTheme.colorScheme.onBackground
         )
 
-        SectionHeader(Strings.appearanceSection(lang))
-        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-            Text(Strings.themeLabel(lang), style = MaterialTheme.typography.bodyMedium)
-            Spacer(Modifier.height(8.dp))
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                AppThemeId.entries.forEach { t ->
-                    FilterChip(
-                        selected = settings.themeId == t,
-                        onClick = { onSelectTheme(t) },
-                        label = { Text(if (lang == AppLanguage.EN) t.labelEn else t.labelId) }
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(12.dp))
-            Text(Strings.languageLabel(lang), style = MaterialTheme.typography.bodyMedium)
-            Spacer(Modifier.height(8.dp))
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = lang == AppLanguage.ID,
-                    onClick = { onSelectLanguage(AppLanguage.ID) },
-                    label = { Text("Indonesia") }
-                )
-                FilterChip(
-                    selected = lang == AppLanguage.EN,
-                    onClick = { onSelectLanguage(AppLanguage.EN) },
-                    label = { Text("English") }
-                )
-            }
-
-            Spacer(Modifier.height(12.dp))
-            Text(Strings.layoutLabel(lang), style = MaterialTheme.typography.bodyMedium)
-            Spacer(Modifier.height(8.dp))
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = settings.layoutMode == LayoutMode.GRID,
-                    onClick = { onSelectLayout(LayoutMode.GRID) },
-                    label = { Text("Grid") }
-                )
-                FilterChip(
-                    selected = settings.layoutMode == LayoutMode.LIST,
-                    onClick = { onSelectLayout(LayoutMode.LIST) },
-                    label = { Text("List") }
-                )
-            }
-        }
-
-        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-        SectionHeader(Strings.networkSection(lang))
-        ListItem(
-            headlineContent = { Text(Strings.globalProxyLabel(lang)) },
-            supportingContent = {
-                Text(
-                    if (settings.globalProxy.isValid) settings.globalProxy.shortLabel()
-                    else Strings.proxyDirect(lang)
-                )
-            },
-            modifier = Modifier.clickable { showGlobalProxyDialog = true }
-        )
-        ListItem(
-            headlineContent = { Text(Strings.ipCheckUrlLabel(lang)) },
-            supportingContent = {
-                Text(settings.ipCheckUrl.ifBlank { "Default (api.ipify.org)" })
-            },
-            modifier = Modifier.clickable { showIpUrlDialog = true }
-        )
-        ListItem(
-            headlineContent = { Text(Strings.checkIpLabel(lang)) },
-            supportingContent = {
-                when {
-                    isCheckingIp -> Text(Strings.tr(lang, "Mengecek...", "Checking..."))
-                    ipCheckResult == null -> Text(Strings.tr(lang, "Ketuk untuk cek IP keluar & VPN", "Tap to check exit IP & VPN"))
-                    ipCheckResult.success -> Text("IP: ${ipCheckResult.ip} · ${ipCheckResult.viaProxy} · VPN: ${if (ipCheckResult.vpnActive) "ON" else "OFF"}")
-                    else -> Text("${Strings.proxyFailedBlocked(lang)} (${ipCheckResult.errorMessage})")
-                }
-            },
-            modifier = Modifier.clickable(enabled = !isCheckingIp, onClick = onRunIpCheck)
-        )
-        if (isCheckingIp) {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp))
-        }
-
-        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-        SectionHeader("Muse Talk (Cloudflare D1)")
-        ListItem(
-            headlineContent = { Text(Strings.tr(lang, "Konfigurasi Server Worker", "Worker Server Config")) },
-            supportingContent = {
-                Text(
-                    if (settings.talkConfig.workerUrl.isBlank()) Strings.tr(lang, "Belum diatur", "Not configured")
-                    else "${settings.talkConfig.workerUrl} (${settings.talkConfig.displayName})"
-                )
-            },
-            modifier = Modifier.clickable { showTalkConfigDialog = true }
-        )
-        ListItem(
-            headlineContent = { Text(Strings.talkTestConnection(lang)) },
-            supportingContent = {
-                Text(talkTestResult ?: Strings.tr(lang, "Ketuk untuk uji /health lalu /fingerprint", "Tap to test /health then /fingerprint"))
-            },
-            modifier = Modifier.clickable {
-                val cfg = settings.talkConfig
-                val tok = SecureVault.decrypt(cfg.encryptedToken)
-                if (cfg.workerUrl.isBlank() || tok.isBlank()) {
-                    talkTestResult = Strings.tr(lang, "URL dan token wajib diisi.", "URL and token are required.")
-                } else {
-                    talkTestResult = Strings.tr(lang, "Menguji...", "Testing...")
-                    scope.launch {
-                        val res = TalkClient.testConnection(cfg.workerUrl, tok)
-                        talkTestResult = res.fold(
-                            onSuccess = { fp -> "OK · actor=${fp.actor} (${fp.role}) · rev=${fp.rev}" },
-                            onFailure = { err -> "Gagal: ${err.message}" }
+        SettingsGroupCard(title = Strings.appearanceSection(lang)) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text(Strings.themeLabel(lang), style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.height(8.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    AppThemeId.entries.forEach { t ->
+                        FilterChip(
+                            selected = settings.themeId == t,
+                            onClick = { onSelectTheme(t) },
+                            label = { Text(if (lang == AppLanguage.EN) t.labelEn else t.labelId) }
                         )
                     }
                 }
-            }
-        )
 
-        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-        SectionHeader(Strings.powerSection(lang))
-        ListItem(
-            headlineContent = { Text(Strings.keepAliveLabel(lang)) },
-            supportingContent = { Text(Strings.keepAliveDesc(lang)) },
-            trailingContent = {
-                Switch(
-                    checked = settings.keepAliveEnabled,
-                    onCheckedChange = onToggleKeepAlive
-                )
-            }
-        )
-        ListItem(
-            headlineContent = { Text(Strings.batteryOptLabel(lang)) },
-            supportingContent = { Text(Strings.batteryOptDesc(lang)) },
-            modifier = Modifier.clickable(onClick = onOpenBatteryOptimization)
-        )
-        ListItem(
-            headlineContent = { Text(Strings.apiKeyVaultTitle(lang)) },
-            supportingContent = { Text(Strings.apiKeyVaultDesc(lang)) },
-            modifier = Modifier.clickable(onClick = onOpenApiKeyVault)
-        )
+                Spacer(Modifier.height(12.dp))
+                Text(Strings.languageLabel(lang), style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.height(6.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = lang == AppLanguage.ID,
+                        onClick = { onSelectLanguage(AppLanguage.ID) },
+                        label = { Text("Indonesia") }
+                    )
+                    FilterChip(
+                        selected = lang == AppLanguage.EN,
+                        onClick = { onSelectLanguage(AppLanguage.EN) },
+                        label = { Text("English") }
+                    )
+                }
 
-        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-        SectionHeader(Strings.aboutSection(lang))
-        ListItem(
-            headlineContent = { Text("Multi-AI Workspace") },
-            supportingContent = {
-                Text("v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE}) · ${BuildConfig.APPLICATION_ID}")
+                Spacer(Modifier.height(12.dp))
+                Text(Strings.layoutLabel(lang), style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.height(6.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = settings.layoutMode == LayoutMode.GRID,
+                        onClick = { onSelectLayout(LayoutMode.GRID) },
+                        label = { Text("Grid") }
+                    )
+                    FilterChip(
+                        selected = settings.layoutMode == LayoutMode.LIST,
+                        onClick = { onSelectLayout(LayoutMode.LIST) },
+                        label = { Text("List") }
+                    )
+                }
             }
-        )
-        ListItem(
-            headlineContent = { Text(Strings.checkUpdateLabel(lang)) },
-            supportingContent = {
-                Text(
-                    if (updateProgress != null) "${(updateProgress * 100).toInt()}%"
-                    else settings.updateManifestUrl
-                )
-            },
-            modifier = Modifier.clickable(enabled = updateProgress == null, onClick = onCheckUpdate)
-        )
-        if (updateProgress != null) {
-            LinearProgressIndicator(
-                progress = { updateProgress },
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+        }
+
+        SettingsGroupCard(title = Strings.networkSection(lang)) {
+            GroupedListItem(
+                headline = Strings.globalProxyLabel(lang),
+                supporting = if (settings.globalProxy.isValid) settings.globalProxy.shortLabel() else Strings.proxyDirect(lang),
+                leading = { Icon(AppIcons.Globe, contentDescription = null) },
+                trailing = { Icon(AppIcons.ChevronRight, contentDescription = null) },
+                onClick = { showGlobalProxyDialog = true }
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+            GroupedListItem(
+                headline = Strings.ipCheckUrlLabel(lang),
+                supporting = settings.ipCheckUrl.ifBlank { "Default (api.ipify.org)" },
+                leading = { Icon(AppIcons.Info, contentDescription = null) },
+                trailing = { Icon(AppIcons.ChevronRight, contentDescription = null) },
+                onClick = { showIpUrlDialog = true }
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+            GroupedListItem(
+                headline = Strings.checkIpLabel(lang),
+                supporting = when {
+                    isCheckingIp -> Strings.tr(lang, "Mengecek...", "Checking...")
+                    ipCheckResult == null -> Strings.tr(lang, "Ketuk untuk cek IP keluar & VPN", "Tap to check exit IP & VPN")
+                    ipCheckResult.success -> "IP: ${ipCheckResult.ip} · ${ipCheckResult.viaProxy} · VPN: ${if (ipCheckResult.vpnActive) "ON" else "OFF"}"
+                    else -> "${Strings.proxyFailedBlocked(lang)} (${ipCheckResult.errorMessage})"
+                },
+                leading = { Icon(AppIcons.Monitor, contentDescription = null) },
+                onClick = if (!isCheckingIp) onRunIpCheck else null
+            )
+            if (isCheckingIp) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp))
+            }
+        }
+
+        SettingsGroupCard(title = "Muse Talk (Cloudflare D1)") {
+            GroupedListItem(
+                headline = Strings.tr(lang, "Konfigurasi Server Worker", "Worker Server Config"),
+                supporting = if (settings.talkConfig.workerUrl.isBlank()) Strings.tr(lang, "Belum diatur", "Not configured")
+                else "${settings.talkConfig.workerUrl} (${settings.talkConfig.displayName})",
+                leading = { Icon(AppIcons.Chat, contentDescription = null) },
+                trailing = { Icon(AppIcons.ChevronRight, contentDescription = null) },
+                onClick = { showTalkConfigDialog = true }
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+            GroupedListItem(
+                headline = Strings.talkTestConnection(lang),
+                supporting = talkTestResult ?: Strings.tr(lang, "Ketuk untuk uji /health lalu /fingerprint", "Tap to test /health then /fingerprint"),
+                leading = { Icon(AppIcons.Refresh, contentDescription = null) },
+                onClick = {
+                    val cfg = settings.talkConfig
+                    val tok = SecureVault.decrypt(cfg.encryptedToken)
+                    if (cfg.workerUrl.isBlank() || tok.isBlank()) {
+                        talkTestResult = Strings.tr(lang, "URL dan token wajib diisi.", "URL and token are required.")
+                    } else {
+                        talkTestResult = Strings.tr(lang, "Menguji...", "Testing...")
+                        scope.launch {
+                            val res = TalkClient.testConnection(cfg.workerUrl, tok)
+                            talkTestResult = res.fold(
+                                onSuccess = { fp -> "OK · actor=${fp.actor} (${fp.role}) · rev=${fp.rev}" },
+                                onFailure = { err -> "Gagal: ${err.message}" }
+                            )
+                        }
+                    }
+                }
             )
         }
-        ListItem(
-            headlineContent = { Text(Strings.tr(lang, "URL Manifest Update", "Update Manifest URL")) },
-            supportingContent = { Text(settings.updateManifestUrl) },
-            modifier = Modifier.clickable { showManifestUrlDialog = true }
-        )
-        ListItem(
-            headlineContent = { Text(Strings.webViewLabel(lang)) },
-            supportingContent = {
-                Text("${webViewStatus.packageName} (${webViewStatus.versionName})")
+
+        SettingsGroupCard(title = Strings.powerSection(lang)) {
+            ListItem(
+                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                headlineContent = { Text(Strings.keepAliveLabel(lang)) },
+                supportingContent = { Text(Strings.keepAliveDesc(lang)) },
+                leadingContent = { Icon(AppIcons.Power, contentDescription = null) },
+                trailingContent = {
+                    Switch(
+                        checked = settings.keepAliveEnabled,
+                        onCheckedChange = onToggleKeepAlive
+                    )
+                }
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+            GroupedListItem(
+                headline = Strings.batteryOptLabel(lang),
+                supporting = Strings.batteryOptDesc(lang),
+                leading = { Icon(AppIcons.Settings, contentDescription = null) },
+                trailing = { Icon(AppIcons.ChevronRight, contentDescription = null) },
+                onClick = onOpenBatteryOptimization
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+            GroupedListItem(
+                headline = Strings.apiKeyVaultTitle(lang),
+                supporting = Strings.apiKeyVaultDesc(lang),
+                leading = { Icon(AppIcons.Key, contentDescription = null) },
+                trailing = { Icon(AppIcons.ChevronRight, contentDescription = null) },
+                onClick = onOpenApiKeyVault
+            )
+        }
+
+        SettingsGroupCard(title = Strings.aboutSection(lang)) {
+            GroupedListItem(
+                headline = "Slotra",
+                supporting = "v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE}) · ${BuildConfig.APPLICATION_ID}",
+                leading = { Icon(AppIcons.Info, contentDescription = null) }
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+            GroupedListItem(
+                headline = Strings.checkUpdateLabel(lang),
+                supporting = if (updateProgress != null) "${(updateProgress * 100).toInt()}%" else settings.updateManifestUrl,
+                leading = { Icon(AppIcons.Refresh, contentDescription = null) },
+                onClick = if (updateProgress == null) onCheckUpdate else null
+            )
+            if (updateProgress != null) {
+                LinearProgressIndicator(
+                    progress = { updateProgress },
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
+                )
             }
-        )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+            GroupedListItem(
+                headline = Strings.tr(lang, "URL Manifest Update", "Update Manifest URL"),
+                supporting = settings.updateManifestUrl,
+                trailing = { Icon(AppIcons.ChevronRight, contentDescription = null) },
+                onClick = { showManifestUrlDialog = true }
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+            GroupedListItem(
+                headline = Strings.webViewLabel(lang),
+                supporting = "${webViewStatus.packageName} (${webViewStatus.versionName})"
+            )
+        }
+        Spacer(Modifier.height(12.dp))
     }
 
     if (showGlobalProxyDialog) {
@@ -296,7 +307,7 @@ fun SettingsScreen(
                 OutlinedTextField(
                     value = text,
                     onValueChange = { text = it },
-                    placeholder = { Text("https://worker-kamu.workers.dev/ip") },
+                    placeholder = { Text("https://muse-talk-workspace.mhazrla.workers.dev/ip") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -353,7 +364,7 @@ fun SettingsScreen(
                         value = workerUrl,
                         onValueChange = { workerUrl = it.trim() },
                         label = { Text("Worker URL") },
-                        placeholder = { Text("https://muse-talk.akun.workers.dev") },
+                        placeholder = { Text("https://muse-talk-workspace.mhazrla.workers.dev") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -424,11 +435,43 @@ fun SettingsScreen(
 }
 
 @Composable
-private fun SectionHeader(title: String) {
-    Text(
-        text = title,
-        style = MaterialTheme.typography.labelMedium,
-        color = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 4.dp)
+private fun SettingsGroupCard(
+    title: String,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.padding(horizontal = 4.dp)
+        )
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surface,
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(16.dp))
+        ) {
+            Column(content = content)
+        }
+    }
+}
+
+@Composable
+private fun GroupedListItem(
+    headline: String,
+    supporting: String,
+    leading: (@Composable () -> Unit)? = null,
+    trailing: (@Composable () -> Unit)? = null,
+    onClick: (() -> Unit)? = null
+) {
+    ListItem(
+        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+        headlineContent = { Text(headline) },
+        supportingContent = { Text(supporting) },
+        leadingContent = leading,
+        trailingContent = trailing,
+        modifier = if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier
     )
 }

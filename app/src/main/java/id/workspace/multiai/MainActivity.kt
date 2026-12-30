@@ -10,10 +10,19 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -31,9 +40,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import id.workspace.multiai.ui.components.SlotraLogo
 import id.workspace.multiai.core.AiProvider
 import id.workspace.multiai.core.AppSettings
 import id.workspace.multiai.core.AppUpdater
@@ -102,6 +113,13 @@ class MainActivity : ComponentActivity() {
             var usages by remember { mutableStateOf<Map<String, SlotUsageEstimate>>(emptyMap()) }
             var currentTab by remember { mutableIntStateOf(0) }
             var subScreen by remember { mutableStateOf(SubScreen.NONE) }
+            var inTalkChatRoom by remember { mutableStateOf(false) }
+            var showSplash by remember { mutableStateOf(true) }
+
+            LaunchedEffect(Unit) {
+                delay(1100L)
+                showSplash = false
+            }
 
             var ipCheckResult by remember { mutableStateOf<IpCheckResult?>(null) }
             var isCheckingIp by remember { mutableStateOf(false) }
@@ -170,6 +188,7 @@ class MainActivity : ComponentActivity() {
                 val lang = settings.language
                 val palette = LocalWorkspacePalette.current
 
+                Box(modifier = Modifier.fillMaxSize()) {
                 if (!settings.onboardingCompleted) {
                     Surface(
                         color = MaterialTheme.colorScheme.background,
@@ -314,7 +333,10 @@ class MainActivity : ComponentActivity() {
                     Scaffold(
                         snackbarHost = { SnackbarHost(snackbarHostState) },
                         bottomBar = {
-                            NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                            if (!inTalkChatRoom) {
+                            Column {
+                                androidx.compose.material3.HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                                NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
                                 NavigationBarItem(
                                     selected = currentTab == 0,
                                     onClick = { currentTab = 0 },
@@ -345,6 +367,8 @@ class MainActivity : ComponentActivity() {
                                     icon = { Icon(AppIcons.Settings, contentDescription = null) },
                                     label = { Text(Strings.tabSettings(lang)) }
                                 )
+                            }
+                            }
                             }
                         }
                     ) { innerPadding ->
@@ -458,7 +482,8 @@ class MainActivity : ComponentActivity() {
 
                                 1 -> TalkScreen(
                                     settings = settings,
-                                    onOpenSettings = { currentTab = 4 }
+                                    onOpenSettings = { currentTab = 4 },
+                                    onInChatRoomChanged = { inRoom -> inTalkChatRoom = inRoom }
                                 )
 
                                 2 -> MonitorScreen(
@@ -634,6 +659,42 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
+                }
+
+                AnimatedVisibility(
+                    visible = showSplash,
+                    exit = fadeOut()
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.background)
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            SlotraLogo(size = 76.dp)
+                            Text(
+                                text = "Slotra",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.onBackground
+                            )
+                            Text(
+                                text = Strings.tr(
+                                    lang,
+                                    "Semua akun AI dalam satu ruang terisolasi",
+                                    "All your AI accounts in one isolated workspace"
+                                ),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            LinearProgressIndicator(modifier = Modifier.width(120.dp))
+                        }
+                    }
+                }
                 }
             }
         }

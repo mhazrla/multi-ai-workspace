@@ -164,11 +164,11 @@ object Strings {
         "Some modern WebView features are unsupported. Please update Android System WebView."
     )
 
-    fun onboardingTitle(lang: AppLanguage) = tr(lang, "Selamat Datang di Multi-AI Workspace", "Welcome to Multi-AI Workspace")
+    fun onboardingTitle(lang: AppLanguage) = tr(lang, "Selamat Datang di Slotra", "Welcome to Slotra")
     fun onboardingSubtitle(lang: AppLanguage) = tr(
         lang,
-        "Kelola hingga 10 akun terisolasi per AI secara gratis tanpa batas.",
-        "Manage up to 10 isolated accounts per AI for free without limits."
+        "Semua akun AI dalam satu ruang terisolasi. Gratis 100% tanpa batas.",
+        "All your AI accounts in one isolated workspace. 100% free without limits."
     )
     fun startFirstAccount(lang: AppLanguage) = tr(lang, "Tambah Akun Pertama", "Add First Account")
     fun skipToDashboard(lang: AppLanguage) = tr(lang, "Masuk ke Dashboard", "Go to Dashboard")

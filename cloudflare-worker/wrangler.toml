@@ -5,5 +5,5 @@ compatibility_date = "2026-12-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "muse-talk"
-database_id = "REPLACE_WITH_D1_DATABASE_ID"
+database_id = "c8f45f10-d1b3-4a37-8a3a-f13b630f8d71"
 migrations_dir = "migrations"

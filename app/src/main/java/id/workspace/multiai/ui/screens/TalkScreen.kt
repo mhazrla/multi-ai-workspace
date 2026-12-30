@@ -1,8 +1,11 @@
 package id.workspace.multiai.ui.screens
 
-import androidx.compose.foundation.BorderStroke
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -12,21 +15,33 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -36,13 +51,16 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
-import id.workspace.multiai.core.AppLanguage
+import androidx.compose.ui.unit.sp
 import id.workspace.multiai.core.AppSettings
 import id.workspace.multiai.core.QuotaExceededException
 import id.workspace.multiai.core.SecureVault
@@ -53,6 +71,7 @@ import id.workspace.multiai.core.TalkMember
 import id.workspace.multiai.core.TalkMessage
 import id.workspace.multiai.core.TalkStokItem
 import id.workspace.multiai.core.TalkVote
+import id.workspace.multiai.ui.components.AppIcons
 import id.workspace.multiai.ui.theme.LocalWorkspacePalette
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -64,12 +83,35 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import kotlin.math.abs
 
-@OptIn(ExperimentalLayoutApi::class)
+private val MemberAvatarPalette = listOf(
+    Color(0xFF4F46E5),
+    Color(0xFF0891B2),
+    Color(0xFF059669),
+    Color(0xFFD97706),
+    Color(0xFFDB2777),
+    Color(0xFF7C3AED)
+)
+
+private data class TalkRoomMeta(
+    val id: String,
+    val title: String,
+    val color: Color
+)
+
+private val DefaultRooms = listOf(
+    TalkRoomMeta("utama", "Ruang Utama", Color(0xFF059669)),
+    TalkRoomMeta("konten", "Divisi Konten", Color(0xFF4F46E5)),
+    TalkRoomMeta("teknis", "Divisi Teknis", Color(0xFF0891B2))
+)
+
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun TalkScreen(
     settings: AppSettings,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onInChatRoomChanged: (Boolean) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -79,30 +121,39 @@ fun TalkScreen(
     val token = remember(cfg.encryptedToken) { SecureVault.decrypt(cfg.encryptedToken) }
 
     if (cfg.workerUrl.isBlank() || token.isBlank()) {
-        Column(
-            verticalArrangement = Arrangement.Center,
+        LaunchedEffect(Unit) { onInChatRoomChanged(false) }
+        Box(
+            contentAlignment = Alignment.Center,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(24.dp)
         ) {
-            Text(Strings.talkTitle(lang), style = MaterialTheme.typography.titleLarge)
-            Spacer(Modifier.height(8.dp))
-            Text(
-                Strings.talkSetupRequired(lang),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(Modifier.height(12.dp))
-            Text("1. Deploy `cloudflare-worker/` ke Cloudflare Workers + D1.", style = MaterialTheme.typography.bodyMedium)
-            Text("2. Set `ROOM_TOKEN` (atau `MEMBER_TOKENS`).", style = MaterialTheme.typography.bodyMedium)
-            Text("3. Masukkan URL & Token di Pengaturan.", style = MaterialTheme.typography.bodyMedium)
-            Spacer(Modifier.height(20.dp))
-            Button(
-                onClick = onOpenSettings,
-                shape = RoundedCornerShape(24.dp),
-                modifier = Modifier.fillMaxWidth().height(48.dp)
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Text(Strings.talkOpenSettings(lang))
+                Column(modifier = Modifier.padding(20.dp)) {
+                    Text("Slotra Talk", style = MaterialTheme.typography.titleLarge)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        Strings.talkSetupRequired(lang),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(14.dp))
+                    Text("1. Deploy folder cloudflare-worker/ ke Cloudflare.", style = MaterialTheme.typography.bodyMedium)
+                    Text("2. Set ROOM_TOKEN (atau MEMBER_TOKENS).", style = MaterialTheme.typography.bodyMedium)
+                    Text("3. Masukkan URL Worker & Token di Pengaturan.", style = MaterialTheme.typography.bodyMedium)
+                    Spacer(Modifier.height(20.dp))
+                    Button(
+                        onClick = onOpenSettings,
+                        shape = RoundedCornerShape(24.dp),
+                        modifier = Modifier.fillMaxWidth().height(48.dp)
+                    ) {
+                        Text(Strings.talkOpenSettings(lang))
+                    }
+                }
             }
         }
         return
@@ -110,18 +161,33 @@ fun TalkScreen(
 
     val db = remember { TalkLocalDb(context) }
     var selectedRoom by remember { mutableStateOf("utama") }
-    var subTab by remember { mutableIntStateOf(0) } // 0: Chat, 1: Stok, 2: Tim
+    var viewMode by remember { mutableIntStateOf(0) } // 0: Inbox, 1: Stok, 2: Tim, 3: Active Chat Room
     var messages by remember { mutableStateOf<List<TalkMessage>>(emptyList()) }
     var members by remember { mutableStateOf<List<TalkMember>>(emptyList()) }
     var stokList by remember { mutableStateOf<List<TalkStokItem>>(emptyList()) }
     var votesMap by remember { mutableStateOf<Map<Long, List<TalkVote>>>(emptyMap()) }
-    var syncStatus by remember { mutableStateOf("Sinkron...") }
+    var syncStatus by remember { mutableStateOf("Menghubungkan...") }
+    var isConnected by remember { mutableStateOf(false) }
     var quotaBlocked by remember { mutableStateOf(false) }
 
     var inputText by remember { mutableStateOf("") }
+    var showAttachSheet by remember { mutableStateOf(false) }
     var showCreatePoll by remember { mutableStateOf(false) }
     var showCreateApproval by remember { mutableStateOf(false) }
     var showAddStok by remember { mutableStateOf(false) }
+    var stokFilter by remember { mutableStateOf("Semua") }
+
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(viewMode) {
+        onInChatRoomChanged(viewMode == 3)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onInChatRoomChanged(false) }
+    }
+    BackHandler(enabled = viewMode == 3) {
+        viewMode = 0
+    }
 
     fun reloadFromDb() {
         messages = db.getMessages(selectedRoom)
@@ -135,7 +201,8 @@ fun TalkScreen(
         val lastRev = db.getLastRev()
         val fp = TalkClient.fingerprint(cfg.workerUrl, token)
         fp.onSuccess { f ->
-            syncStatus = "rev ${f.rev}"
+            isConnected = true
+            syncStatus = "Tersambung · rev ${f.rev}"
             if (f.rev > lastRev) {
                 val ch = TalkClient.fetchChanges(cfg.workerUrl, token, lastRev)
                 ch.onSuccess { delta ->
@@ -147,8 +214,9 @@ fun TalkScreen(
                 }
             }
         }.onFailure { err ->
+            isConnected = false
             if (err is QuotaExceededException) quotaBlocked = true
-            syncStatus = err.message ?: "offline"
+            syncStatus = err.message ?: "Offline"
         }
     }
 
@@ -159,78 +227,143 @@ fun TalkScreen(
             val prevCount = messages.size
             syncOnce()
             idleTicks = if (messages.size == prevCount) idleTicks + 1 else 0
-            // Adaptive polling: 12s when active, slows to 30s when quiet (PRD v1.1)
             delay(if (idleTicks >= 3) 30_000L else 12_000L)
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 16.dp)
-    ) {
-        Spacer(Modifier.height(10.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+    LaunchedEffect(messages.size, viewMode) {
+        if (viewMode == 3 && messages.isNotEmpty()) {
+            listState.animateScrollToItem(messages.lastIndex)
+        }
+    }
+
+    if (viewMode == 3) {
+        val roomMeta = DefaultRooms.firstOrNull { it.id == selectedRoom } ?: DefaultRooms.first()
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .imePadding()
         ) {
-            Column {
-                Text(Strings.talkTitle(lang), style = MaterialTheme.typography.titleLarge)
-                Text(
-                    text = "${cfg.displayName} · $syncStatus",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (quotaBlocked) palette.statusError else palette.statusOk
-                )
+            // WhatsApp-style Active Chat Header
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp, vertical = 6.dp)
+                    ) {
+                        IconButton(onClick = { viewMode = 0 }) {
+                            Icon(AppIcons.ArrowBack, contentDescription = Strings.back(lang))
+                        }
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(roomMeta.color)
+                        ) {
+                            Text("#", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { viewMode = 2 }
+                        ) {
+                            Text(
+                                text = roomMeta.title,
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = syncStatus,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (isConnected) palette.statusOk else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        IconButton(onClick = { scope.launch { syncOnce() } }) {
+                            Icon(AppIcons.Refresh, contentDescription = Strings.reload(lang))
+                        }
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                listOf("utama", "konten", "teknis").forEach { room ->
-                    FilterChip(
-                        selected = selectedRoom == room,
-                        onClick = { selectedRoom = room },
-                        label = { Text("#$room") }
+
+            if (quotaBlocked) {
+                Surface(
+                    color = palette.statusError.copy(alpha = 0.16f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = Strings.talkQuotaExceeded(lang),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.statusError,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                     )
                 }
             }
-        }
 
-        if (quotaBlocked) {
-            Surface(
-                color = palette.statusError.copy(alpha = 0.16f),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
-            ) {
-                Text(
-                    text = Strings.talkQuotaExceeded(lang),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = palette.statusError,
-                    modifier = Modifier.padding(10.dp)
-                )
-            }
-        }
-
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.padding(vertical = 6.dp)
-        ) {
-            FilterChip(selected = subTab == 0, onClick = { subTab = 0 }, label = { Text("Chat") })
-            FilterChip(selected = subTab == 1, onClick = { subTab = 1 }, label = { Text("Stok (${stokList.size})") })
-            FilterChip(selected = subTab == 2, onClick = { subTab = 2 }, label = { Text("Tim (${members.size})") })
-        }
-
-        when (subTab) {
-            0 -> {
-                LazyColumn(
-                    contentPadding = PaddingValues(bottom = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
+            if (messages.isEmpty()) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.weight(1f).fillMaxWidth().padding(24.dp)
                 ) {
-                    items(messages, key = { it.id }) { msg ->
-                        TalkMessageCard(
+                    Text(
+                        text = Strings.tr(
+                            lang,
+                            "Belum ada percakapan di #${roomMeta.id}. Mulai kirim pesan di bawah.",
+                            "No messages in #${roomMeta.id} yet. Start typing below."
+                        ),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.weight(1f).fillMaxWidth()
+                ) {
+                    item {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surface
+                            ) {
+                                Text(
+                                    text = Strings.tr(lang, "Hari ini", "Today"),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                    itemsIndexed(messages, key = { _, m -> m.id }) { idx, msg ->
+                        val prev = messages.getOrNull(idx - 1)
+                        val isOutgoing = msg.sender.equals(cfg.displayName, ignoreCase = true) ||
+                            (cfg.role == "admin" && msg.sender.equals("Admin", ignoreCase = true))
+                        val prevOutgoing = prev != null && (prev.sender.equals(cfg.displayName, ignoreCase = true) ||
+                            (cfg.role == "admin" && prev.sender.equals("Admin", ignoreCase = true)))
+                        val sameSender = prev != null && prev.sender == msg.sender && prevOutgoing == isOutgoing
+
+                        WhatsAppBubble(
                             msg = msg,
+                            isOutgoing = isOutgoing,
+                            sameSender = sameSender,
                             votes = votesMap[msg.id].orEmpty(),
                             isAdmin = cfg.role == "admin",
-                            accent = MaterialTheme.colorScheme.primary,
                             onVote = { optIdx ->
                                 scope.launch {
                                     TalkClient.votePoll(cfg.workerUrl, token, msg.id, optIdx)
@@ -246,42 +379,81 @@ fun TalkScreen(
                         )
                     }
                 }
+            }
 
-                if (members.isNotEmpty()) {
+            // Contextual @mention strip when user types '@'
+            val lastWord = inputText.substringAfterLast(' ')
+            if (lastWord.startsWith("@") && members.isNotEmpty()) {
+                val query = lastWord.drop(1).lowercase()
+                val matched = members.filter { it.name.lowercase().contains(query) }.take(5)
+                if (matched.isNotEmpty()) {
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.padding(bottom = 4.dp)
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
                     ) {
-                        members.take(5).forEach { m ->
+                        matched.forEach { m ->
                             FilterChip(
                                 selected = false,
-                                onClick = { inputText = "${inputText}@${m.name} " },
+                                onClick = {
+                                    val prefix = inputText.dropLast(lastWord.length)
+                                    inputText = "$prefix@${m.name} "
+                                },
                                 label = { Text("@${m.name}") }
                             )
                         }
                     }
                 }
+            }
 
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(bottom = 8.dp)
+            // WhatsApp-style Bottom Composer
+            Row(
+                verticalAlignment = Alignment.Bottom,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    modifier = Modifier.weight(1f)
                 ) {
-                    TextButton(onClick = { showCreatePoll = true }) { Text("+Poll") }
-                    TextButton(onClick = { showCreateApproval = true }) { Text("+Izin") }
-                    OutlinedTextField(
-                        value = inputText,
-                        onValueChange = { inputText = it },
-                        placeholder = { Text(Strings.tr(lang, "Pesan / @sebut...", "Message / @mention...")) },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Button(
-                        onClick = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(start = 4.dp, end = 8.dp)
+                    ) {
+                        IconButton(onClick = { showAttachSheet = true }, modifier = Modifier.size(40.dp)) {
+                            Icon(
+                                AppIcons.Add,
+                                contentDescription = Strings.tr(lang, "Lampiran", "Attach"),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        OutlinedTextField(
+                            value = inputText,
+                            onValueChange = { inputText = it },
+                            placeholder = { Text(Strings.tr(lang, "Ketik pesan...", "Type a message...")) },
+                            shape = RoundedCornerShape(24.dp),
+                            maxLines = 4,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                Surface(
+                    shape = CircleShape,
+                    color = if (inputText.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable(enabled = inputText.isNotBlank()) {
                             val txt = inputText.trim()
                             if (txt.isNotEmpty()) {
                                 inputText = ""
-                                val mentions = Regex("@([A-Za-z0-9_-]+)").findAll(txt).map { it.groupValues[1] }.toList()
+                                val mentions = Regex("@([A-Za-z0-9_-]+)")
+                                    .findAll(txt)
+                                    .map { it.groupValues[1] }
+                                    .toList()
                                 scope.launch {
                                     TalkClient.sendMessage(
                                         cfg.workerUrl,
@@ -294,106 +466,285 @@ fun TalkScreen(
                                     syncOnce()
                                 }
                             }
-                        },
-                        shape = RoundedCornerShape(20.dp)
-                    ) {
-                        Text(">")
-                    }
-                }
-            }
-
-            1 -> {
-                Button(
-                    onClick = { showAddStok = true },
-                    shape = RoundedCornerShape(24.dp),
-                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
-                ) {
-                    Text(Strings.tr(lang, "+ Tambah Stok Konten", "+ Add Content Stock"))
-                }
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    contentPadding = PaddingValues(bottom = 16.dp),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    items(stokList, key = { it.id }) { item ->
-                        OutlinedCard(
-                            shape = RoundedCornerShape(16.dp),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.padding(14.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text(item.title, style = MaterialTheme.typography.titleMedium)
-                                    Text(
-                                        item.status,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                                if (item.note.isNotBlank()) {
-                                    Text(item.note, style = MaterialTheme.typography.bodyMedium)
-                                }
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    TextButton(onClick = {
-                                        val nextStatus = if (item.status == "Menunggu ACC") "Tayang" else "Menunggu ACC"
-                                        scope.launch {
-                                            TalkClient.upsertStok(cfg.workerUrl, token, item.id, item.title, nextStatus, item.owner, item.note)
-                                            syncOnce()
-                                        }
-                                    }) { Text(Strings.tr(lang, "Ubah Status", "Toggle Status")) }
-                                    TextButton(onClick = {
-                                        scope.launch {
-                                            TalkClient.deleteStok(cfg.workerUrl, token, item.id)
-                                            db.deleteStokLocal(item.id)
-                                            reloadFromDb()
-                                        }
-                                    }) { Text(Strings.delete(lang), color = palette.statusError) }
-                                }
-                            }
                         }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = AppIcons.Send,
+                            contentDescription = Strings.tr(lang, "Kirim", "Send"),
+                            tint = if (inputText.isNotBlank()) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
                     }
                 }
             }
-
-            2 -> {
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    contentPadding = PaddingValues(bottom = 16.dp),
-                    modifier = Modifier.fillMaxSize()
+        }
+    } else {
+        // Inbox / Stok / Tim Hub (no horizontal scrollbar on pills)
+        Column(modifier = Modifier.fillMaxSize()) {
+            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    items(members, key = { it.name }) { m ->
-                        OutlinedCard(
-                            shape = RoundedCornerShape(16.dp),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                            modifier = Modifier.fillMaxWidth()
+                    Text("Slotra Talk", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        text = if (isConnected) "Tersambung" else "Offline",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (isConnected) palette.statusOk else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                // 3-column full-width segmented grid (zero horizontal overflow)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    val tabs = listOf(
+                        "Obrolan (${DefaultRooms.size})" to 0,
+                        "Stok (${stokList.size})" to 1,
+                        "Tim (${members.size})" to 2
+                    )
+                    tabs.forEach { (label, idx) ->
+                        val active = viewMode == idx
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(36.dp)
+                                .clip(RoundedCornerShape(20.dp))
+                                .clickable { viewMode = idx }
                         ) {
-                            Column(modifier = Modifier.padding(14.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text("${m.name} (${m.role})", style = MaterialTheme.typography.titleMedium)
-                                    Text(
-                                        m.divisi.ifBlank { "Umum" },
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                                if (m.statusText.isNotBlank()) {
-                                    Text(m.statusText, style = MaterialTheme.typography.bodyMedium)
-                                }
+                            Box(contentAlignment = Alignment.Center) {
                                 Text(
-                                    text = "Last seen: ${m.lastSeen?.take(19)?.replace('T', ' ') ?: "-"}",
+                                    text = label,
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
                     }
                 }
+            }
+
+            when (viewMode) {
+                0 -> {
+                    LazyColumn(modifier = Modifier.fillMaxSize()) {
+                        items(DefaultRooms, key = { it.id }) { room ->
+                            val roomMsgs = db.getMessages(room.id)
+                            val last = roomMsgs.lastOrNull()
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        selectedRoom = room.id
+                                        viewMode = 3
+                                    }
+                                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .clip(CircleShape)
+                                        .background(room.color)
+                                ) {
+                                    Text("#", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                                }
+                                Spacer(Modifier.width(14.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(room.title, style = MaterialTheme.typography.titleMedium)
+                                        Text(
+                                            text = last?.createdAt?.let { if (it.length >= 16) it.substring(11, 16) else "" } ?: "",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Spacer(Modifier.height(3.dp))
+                                    Text(
+                                        text = last?.let { "${it.sender}: ${it.text}" } ?: Strings.tr(lang, "Ketuk untuk membuka ruang #${room.id}", "Tap to open #${room.id}"),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outline,
+                                modifier = Modifier.padding(start = 78.dp)
+                            )
+                        }
+                    }
+                }
+
+                1 -> {
+                    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf("Semua", "Menunggu ACC", "Tayang").forEach { st ->
+                                FilterChip(
+                                    selected = stokFilter == st,
+                                    onClick = { stokFilter = st },
+                                    label = { Text(st) }
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Button(
+                            onClick = { showAddStok = true },
+                            shape = RoundedCornerShape(24.dp),
+                            modifier = Modifier.fillMaxWidth().height(48.dp)
+                        ) {
+                            Text(Strings.tr(lang, "Tambah Stok Konten", "Add Content Stock"))
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        val filteredStok = if (stokFilter == "Semua") stokList else stokList.filter { it.status == stokFilter }
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            contentPadding = PaddingValues(bottom = 16.dp),
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            items(filteredStok, key = { it.id }) { item ->
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = MaterialTheme.colorScheme.surface,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(modifier = Modifier.padding(14.dp)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(item.title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                                            Surface(
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = (if (item.status == "Tayang") palette.statusOk else palette.statusProcess).copy(alpha = 0.16f)
+                                            ) {
+                                                Text(
+                                                    item.status,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = if (item.status == "Tayang") palette.statusOk else palette.statusProcess,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                        }
+                                        if (item.note.isNotBlank()) {
+                                            Spacer(Modifier.height(4.dp))
+                                            Text(item.note, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            TextButton(onClick = {
+                                                val nextStatus = if (item.status == "Menunggu ACC") "Tayang" else "Menunggu ACC"
+                                                scope.launch {
+                                                    TalkClient.upsertStok(cfg.workerUrl, token, item.id, item.title, nextStatus, item.owner, item.note)
+                                                    syncOnce()
+                                                }
+                                            }) { Text(Strings.tr(lang, "Ubah Status", "Toggle Status")) }
+                                            TextButton(onClick = {
+                                                scope.launch {
+                                                    TalkClient.deleteStok(cfg.workerUrl, token, item.id)
+                                                    db.deleteStokLocal(item.id)
+                                                    reloadFromDb()
+                                                }
+                                            }) { Text(Strings.delete(lang), color = palette.statusError) }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                2 -> {
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        contentPadding = PaddingValues(16.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        items(members, key = { it.name }) { m ->
+                            val avatarColor = MemberAvatarPalette[abs(m.name.hashCode()) % MemberAvatarPalette.size]
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.surface,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth().padding(14.dp)
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.size(40.dp).clip(CircleShape).background(avatarColor)
+                                    ) {
+                                        Text(
+                                            text = m.name.firstOrNull()?.uppercaseChar()?.toString() ?: "?",
+                                            color = Color.White,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                    Spacer(Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text(m.name, style = MaterialTheme.typography.titleMedium)
+                                            Text(
+                                                "${m.role} · ${m.divisi.ifBlank { "Umum" }}",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                        if (m.statusText.isNotBlank()) {
+                                            Text(m.statusText, style = MaterialTheme.typography.bodyMedium)
+                                        }
+                                        Text(
+                                            text = "Terakhir cek: ${m.lastSeen?.take(16)?.replace('T', ' ') ?: "-"}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showAttachSheet) {
+        ModalBottomSheet(onDismissRequest = { showAttachSheet = false }) {
+            Column(modifier = Modifier.padding(bottom = 24.dp)) {
+                ListItem(
+                    headlineContent = { Text(Strings.tr(lang, "Buat Polling", "Create Poll")) },
+                    supportingContent = { Text(Strings.tr(lang, "Kumpulkan suara anggota tim", "Collect team votes")) },
+                    leadingContent = { Icon(AppIcons.Monitor, contentDescription = null) },
+                    modifier = Modifier.clickable {
+                        showAttachSheet = false
+                        showCreatePoll = true
+                    }
+                )
+                ListItem(
+                    headlineContent = { Text(Strings.tr(lang, "Minta Approval Izin", "Request Approval")) },
+                    supportingContent = { Text(Strings.tr(lang, "Kartu Setuju / Tolak untuk admin", "Approve / Reject card for admins")) },
+                    leadingContent = { Icon(AppIcons.Check, contentDescription = null) },
+                    modifier = Modifier.clickable {
+                        showAttachSheet = false
+                        showCreateApproval = true
+                    }
+                )
             }
         }
     }
@@ -490,11 +841,12 @@ fun TalkScreen(
 }
 
 @Composable
-private fun TalkMessageCard(
+private fun WhatsAppBubble(
     msg: TalkMessage,
+    isOutgoing: Boolean,
+    sameSender: Boolean,
     votes: List<TalkVote>,
     isAdmin: Boolean,
-    accent: androidx.compose.ui.graphics.Color,
     onVote: (Int) -> Unit,
     onApprove: (Boolean) -> Unit
 ) {
@@ -502,81 +854,164 @@ private fun TalkMessageCard(
     val payloadObj = remember(msg.payload) {
         runCatching { Json.parseToJsonElement(msg.payload).jsonObject }.getOrNull()
     }
+    val bubbleShape = if (isOutgoing) {
+        RoundedCornerShape(topStart = 16.dp, topEnd = if (sameSender) 16.dp else 4.dp, bottomStart = 16.dp, bottomEnd = 16.dp)
+    } else {
+        RoundedCornerShape(topStart = if (sameSender) 4.dp else 16.dp, topEnd = 16.dp, bottomStart = 4.dp, bottomEnd = 16.dp)
+    }
+    val bubbleColor = if (isOutgoing) palette.outgoingBubble else MaterialTheme.colorScheme.surface
+    val textColor = if (isOutgoing) palette.outgoingBubbleText else MaterialTheme.colorScheme.onSurface
+    val timeText = remember(msg.createdAt) {
+        if (msg.createdAt.length >= 16) msg.createdAt.substring(11, 16) else ""
+    }
 
-    OutlinedCard(
-        shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-        modifier = Modifier.fillMaxWidth()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = if (sameSender) 0.dp else 6.dp),
+        horizontalArrangement = if (isOutgoing) Arrangement.End else Arrangement.Start,
+        verticalAlignment = Alignment.Bottom
     ) {
-        Column(modifier = Modifier.padding(12.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(msg.sender, style = MaterialTheme.typography.titleMedium, color = accent)
-                Text(
-                    msg.createdAt.take(16).replace('T', ' '),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+        if (!isOutgoing) {
+            if (sameSender) {
+                Spacer(Modifier.width(36.dp))
+            } else {
+                val avatarColor = MemberAvatarPalette[abs(msg.sender.hashCode()) % MemberAvatarPalette.size]
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .padding(end = 8.dp)
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(avatarColor)
+                ) {
+                    Text(
+                        text = msg.sender.firstOrNull()?.uppercaseChar()?.toString() ?: "?",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
-            Spacer(Modifier.height(4.dp))
+        }
 
-            val annotated = remember(msg.text) {
-                buildAnnotatedString {
-                    val words = msg.text.split(" ")
-                    words.forEachIndexed { idx, w ->
-                        if (w.startsWith("@") && w.length > 1) {
-                            withStyle(SpanStyle(color = accent, fontWeight = FontWeight.Bold)) {
+        Surface(
+            shape = bubbleShape,
+            color = bubbleColor,
+            modifier = Modifier.widthIn(min = 100.dp, max = 300.dp)
+        ) {
+            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                if (!isOutgoing && !sameSender) {
+                    Text(
+                        text = msg.sender,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(Modifier.height(2.dp))
+                }
+
+                val accentColor = MaterialTheme.colorScheme.primary
+                val annotated = remember(msg.text) {
+                    buildAnnotatedString {
+                        val words = msg.text.split(" ")
+                        words.forEachIndexed { idx, w ->
+                            if (w.startsWith("@") && w.length > 1) {
+                                withStyle(SpanStyle(color = accentColor, fontWeight = FontWeight.Bold)) {
+                                    append(w)
+                                }
+                            } else {
                                 append(w)
                             }
-                        } else {
-                            append(w)
+                            if (idx < words.lastIndex) append(" ")
                         }
-                        if (idx < words.lastIndex) append(" ")
                     }
                 }
-            }
-            if (msg.text.isNotBlank()) {
-                Text(annotated, style = MaterialTheme.typography.bodyMedium)
-            }
+                if (msg.text.isNotBlank()) {
+                    Text(text = annotated, style = MaterialTheme.typography.bodyMedium, color = textColor)
+                }
 
-            // Poll card
-            payloadObj?.get("poll")?.jsonObject?.let { poll ->
-                val options = poll["options"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content } ?: emptyList()
-                Spacer(Modifier.height(8.dp))
-                options.forEachIndexed { idx, opt ->
-                    val count = votes.count { it.optionIndex == idx }
-                    OutlinedButton(
-                        onClick = { onVote(idx) },
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)
+                payloadObj?.get("poll")?.jsonObject?.let { poll ->
+                    val options = poll["options"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content } ?: emptyList()
+                    val totalVotes = votes.size.coerceAtLeast(1)
+                    Spacer(Modifier.height(8.dp))
+                    options.forEachIndexed { idx, opt ->
+                        val count = votes.count { it.optionIndex == idx }
+                        val ratio = count.toFloat() / totalVotes.toFloat()
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 3.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                                .clickable { onVote(idx) }
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(opt, style = MaterialTheme.typography.labelMedium, color = textColor)
+                                Text("$count", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                            }
+                            Spacer(Modifier.height(5.dp))
+                            LinearProgressIndicator(
+                                progress = { ratio },
+                                modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp))
+                            )
+                        }
+                    }
+                }
+
+                payloadObj?.get("approval")?.jsonObject?.let { app ->
+                    val status = app["status"]?.jsonPrimitive?.content ?: "pending"
+                    Spacer(Modifier.height(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("$opt ($count)")
+                        Column(modifier = Modifier.padding(10.dp)) {
+                            Text(
+                                text = "Approval: $status",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = when (status) {
+                                    "approved" -> palette.statusOk
+                                    "rejected" -> palette.statusError
+                                    else -> palette.statusProcess
+                                }
+                            )
+                            if (status == "pending" && isAdmin) {
+                                Spacer(Modifier.height(6.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TextButton(onClick = { onApprove(false) }) {
+                                        Text("Tolak", color = palette.statusError)
+                                    }
+                                    Button(onClick = { onApprove(true) }, shape = RoundedCornerShape(20.dp)) {
+                                        Text("Setujui")
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-            }
 
-            // Approval card
-            payloadObj?.get("approval")?.jsonObject?.let { app ->
-                val status = app["status"]?.jsonPrimitive?.content ?: "pending"
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = "Approval: $status",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = when (status) {
-                        "approved" -> palette.statusOk
-                        "rejected" -> palette.statusError
-                        else -> palette.statusProcess
-                    }
-                )
-                if (status == "pending" && isAdmin) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(onClick = { onApprove(false) }) {
-                            Text("Tolak", color = palette.statusError)
-                        }
-                        Button(onClick = { onApprove(true) }) {
-                            Text("Setujui")
-                        }
+                Spacer(Modifier.height(3.dp))
+                Row(
+                    modifier = Modifier.align(Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = timeText,
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (isOutgoing) {
+                        Icon(
+                            imageVector = AppIcons.Check,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(13.dp)
+                        )
                     }
                 }
             }

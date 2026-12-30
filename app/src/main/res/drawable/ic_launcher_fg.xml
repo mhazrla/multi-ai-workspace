@@ -4,7 +4,17 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- Slotra 4-slot geometric S monogram -->
     <path
         android:fillColor="#A3E635"
-        android:pathData="M34,34h16v16h-16zM58,34h16v16h-16zM34,58h16v16h-16zM58,58h16v16h-16z" />
+        android:pathData="M34,30 h22 a5,5 0 0 1 5,5 v8 a5,5 0 0 1 -5,5 h-22 a5,5 0 0 1 -5,-5 v-8 a5,5 0 0 1 5,-5 z" />
+    <path
+        android:fillColor="#F4F6FA"
+        android:pathData="M65,30 h9 a5,5 0 0 1 5,5 v8 a5,5 0 0 1 -5,5 h-9 a5,5 0 0 1 -5,-5 v-8 a5,5 0 0 1 5,-5 z" />
+    <path
+        android:fillColor="#F4F6FA"
+        android:pathData="M34,54 h40 a5,5 0 0 1 5,5 v4 a5,5 0 0 1 -5,5 h-40 a5,5 0 0 1 -5,-5 v-4 a5,5 0 0 1 5,-5 z" />
+    <path
+        android:fillColor="#F4F6FA"
+        android:pathData="M34,70 h40 a5,5 0 0 1 5,5 v3 a5,5 0 0 1 -5,5 h-40 a5,5 0 0 1 -5,-5 v-3 a5,5 0 0 1 5,-5 z" />
 </vector>
