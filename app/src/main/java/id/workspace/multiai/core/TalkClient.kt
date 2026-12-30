@@ -187,4 +187,21 @@ object TalkClient {
                 Unit
             }
         }
+
+    suspend fun registerDeviceToken(
+        workerUrl: String,
+        token: String,
+        fcmToken: String,
+        memberName: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val body = buildJsonObject {
+                put("token", fcmToken)
+                put("member", memberName)
+                put("platform", "android")
+            }
+            executeJson("POST", "${cleanBase(workerUrl)}/devices", token, json.encodeToString(body))
+            Unit
+        }
+    }
 }

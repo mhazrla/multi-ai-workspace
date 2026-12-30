@@ -21,3 +21,4 @@ cloudflare-worker/.dev.vars
 *.p12
 *.key
 secrets/
+app/google-services.json

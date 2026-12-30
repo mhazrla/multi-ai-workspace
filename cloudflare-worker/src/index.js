@@ -12,6 +12,128 @@
 
 const MAX_BODY_BYTES = 512 * 1024; // 500 KiB limit
 
+let cachedFcmAccessToken = { token: '', expiresAt: 0 };
+
+function base64UrlEncode(input) {
+  const bytes = typeof input === 'string' ? new TextEncoder().encode(input) : new Uint8Array(input);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function importPkcs8PrivateKey(pem) {
+  const clean = String(pem || '')
+    .replace(/-----BEGIN PRIVATE KEY-----/g, '')
+    .replace(/-----END PRIVATE KEY-----/g, '')
+    .replace(/\s+/g, '');
+  const bin = atob(clean);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return crypto.subtle.importKey(
+    'pkcs8',
+    bytes.buffer,
+    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+}
+
+async function getFcmAccessToken(sa) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (cachedFcmAccessToken.token && cachedFcmAccessToken.expiresAt > nowSec + 60) {
+    return cachedFcmAccessToken.token;
+  }
+  const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+  const claim = base64UrlEncode(JSON.stringify({
+    iss: sa.client_email,
+    scope: 'https://www.googleapis.com/auth/firebase.messaging',
+    aud: 'https://oauth2.googleapis.com/token',
+    iat: nowSec,
+    exp: nowSec + 3600,
+  }));
+  const signingInput = `${header}.${claim}`;
+  const key = await importPkcs8PrivateKey(sa.private_key);
+  const sig = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, new TextEncoder().encode(signingInput));
+  const jwt = `${signingInput}.${base64UrlEncode(sig)}`;
+
+  const res = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: `grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=${encodeURIComponent(jwt)}`,
+  });
+  if (!res.ok) return '';
+  const data = await res.json();
+  if (!data.access_token) return '';
+  cachedFcmAccessToken = {
+    token: data.access_token,
+    expiresAt: nowSec + Number(data.expires_in || 3500),
+  };
+  return cachedFcmAccessToken.token;
+}
+
+async function sendFcmPushForMessage(env, sender, room, text) {
+  if (!env.FCM_SERVICE_ACCOUNT_JSON) return;
+  let sa;
+  try {
+    sa = JSON.parse(env.FCM_SERVICE_ACCOUNT_JSON);
+  } catch {
+    return;
+  }
+  if (!sa?.project_id || !sa?.client_email || !sa?.private_key) return;
+
+  const accessToken = await getFcmAccessToken(sa);
+  if (!accessToken) return;
+
+  const rows = await env.DB.prepare(
+    'SELECT token FROM fcm_devices WHERE LOWER(member_name) != LOWER(?) LIMIT 50'
+  )
+    .bind(sender)
+    .all();
+  const tokens = (rows.results || []).map((r) => r.token).filter(Boolean);
+  if (!tokens.length) return;
+
+  const fcmEndpoint = `https://fcm.googleapis.com/v1/projects/${sa.project_id}/messages:send`;
+  const preview = String(text || '').slice(0, 180) || 'Pesan baru di Slotra Talk';
+
+  await Promise.allSettled(
+    tokens.map(async (deviceToken) => {
+      const resp = await fetch(fcmEndpoint, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${accessToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          message: {
+            token: deviceToken,
+            notification: {
+              title: `Slotra Talk · ${sender}`,
+              body: preview,
+            },
+            data: {
+              sender: String(sender),
+              room: String(room || 'utama'),
+              text: preview,
+            },
+            android: {
+              priority: 'HIGH',
+              notification: {
+                channel_id: 'talk_messages_v2',
+              },
+            },
+          },
+        }),
+      });
+      if (resp.status === 404 || resp.status === 400) {
+        const errBody = await resp.text().catch(() => '');
+        if (resp.status === 404 || errBody.includes('UNREGISTERED')) {
+          await env.DB.prepare('DELETE FROM fcm_devices WHERE token = ?').bind(deviceToken).run();
+        }
+      }
+    })
+  );
+}
+
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
@@ -126,7 +248,7 @@ async function touchLastSeen(env, actor) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     if (request.method === 'OPTIONS') {
       return json({ ok: true }, 204);
     }
@@ -240,6 +362,9 @@ export default {
       const inserted = await env.DB.prepare('SELECT * FROM messages WHERE id = ?')
         .bind(res.meta.last_row_id)
         .first();
+      if (ctx && typeof ctx.waitUntil === 'function') {
+        ctx.waitUntil(sendFcmPushForMessage(env, sender, room, text));
+      }
       return json({ ok: true, message: inserted, rev }, 201);
     }
 
@@ -378,6 +503,45 @@ export default {
         .bind(rev, nowIso(), msgId)
         .run();
       return json({ ok: true, deleted: true, rev });
+    }
+
+    // --- POST /devices & DELETE /devices (FCM token registration) ---
+    if (path === '/devices' && request.method === 'POST') {
+      const { tooLarge, body } = await readBoundedJson(request);
+      if (tooLarge) return json({ ok: false, error: 'Payload too large' }, 413);
+      const deviceToken = String(body.token || '').trim();
+      if (deviceToken.length < 20 || deviceToken.length > 512) {
+        return json({ ok: false, error: 'Invalid device token' }, 400);
+      }
+      const memberName = actor.isLegacyRoomToken ? String(body.member || actor.name).trim() : actor.name;
+      const platform = String(body.platform || 'android').slice(0, 24);
+      const now = nowIso();
+      await env.DB.prepare(
+        `INSERT INTO fcm_devices (token, member_name, platform, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(token) DO UPDATE SET
+           member_name = excluded.member_name,
+           platform = excluded.platform,
+           updated_at = excluded.updated_at`
+      )
+        .bind(deviceToken, memberName, platform, now)
+        .run();
+      return json({ ok: true, member: memberName });
+    }
+
+    if (path === '/devices' && request.method === 'DELETE') {
+      const { tooLarge, body } = await readBoundedJson(request);
+      if (tooLarge) return json({ ok: false, error: 'Payload too large' }, 413);
+      const deviceToken = String(body.token || '').trim();
+      if (!deviceToken) return json({ ok: false, error: 'Token required' }, 400);
+      if (actor.role === 'admin') {
+        await env.DB.prepare('DELETE FROM fcm_devices WHERE token = ?').bind(deviceToken).run();
+      } else {
+        await env.DB.prepare('DELETE FROM fcm_devices WHERE token = ? AND member_name = ?')
+          .bind(deviceToken, actor.name)
+          .run();
+      }
+      return json({ ok: true });
     }
 
     // --- GET /members & POST /members ---

@@ -60,6 +60,11 @@ class KeepAliveService : Service() {
     }
 
     private fun startTalkPollingIfNeeded() {
+        val hasFcm = runCatching {
+            com.google.firebase.FirebaseApp.getApps(applicationContext).isNotEmpty()
+        }.getOrDefault(false)
+        if (hasFcm) return
+
         if (pollJob?.isActive == true) return
         pollJob = serviceScope.launch {
             val db = TalkLocalDb(applicationContext)

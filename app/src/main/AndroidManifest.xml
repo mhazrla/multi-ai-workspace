@@ -101,6 +101,18 @@
                 android:value="Keeps user-opened AI workspace sessions warm in the background at user opt-in" />
         </service>
 
+        <service
+            android:name=".service.SlotraFcmService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_channel_id"
+            android:value="talk_messages_v2" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

@@ -65,6 +65,7 @@ import id.workspace.multiai.core.UpdateManifest
 import id.workspace.multiai.core.WebViewCompatCheck
 import id.workspace.multiai.core.WorkspaceStore
 import id.workspace.multiai.service.KeepAliveService
+import id.workspace.multiai.service.SlotraFcmService
 import id.workspace.multiai.service.TalkSyncWorker
 import id.workspace.multiai.ui.components.AppIcons
 import id.workspace.multiai.ui.screens.AccountsScreen
@@ -211,6 +212,7 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(settings.talkConfig.workerUrl) {
                 if (settings.talkConfig.workerUrl.isNotBlank()) {
                     requestNotificationPermissionIfNeeded(startKeepAliveOnGrant = false)
+                    SlotraFcmService.syncTokenIfConfigured(this@MainActivity)
                 }
             }
 
@@ -699,6 +701,7 @@ class MainActivity : ComponentActivity() {
                                             }
                                             if (finalCfg.workerUrl.isNotBlank() && tok.isNotBlank()) {
                                                 requestNotificationPermissionIfNeeded(startKeepAliveOnGrant = false)
+                                                SlotraFcmService.syncTokenIfConfigured(this@MainActivity)
                                                 TalkSyncWorker.schedule(this@MainActivity)
                                             } else {
                                                 TalkSyncWorker.cancel(this@MainActivity)
