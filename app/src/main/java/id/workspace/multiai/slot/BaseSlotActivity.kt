@@ -88,6 +88,7 @@ import id.workspace.multiai.MainActivity
 import id.workspace.multiai.core.AiProvider
 import id.workspace.multiai.core.AppLanguage
 import id.workspace.multiai.core.AppThemeId
+import id.workspace.multiai.core.AutoApproveMode
 import id.workspace.multiai.core.BroadcastStepResult
 import id.workspace.multiai.core.DownloadEntry
 import id.workspace.multiai.core.NetworkUtils
@@ -127,6 +128,10 @@ abstract class BaseSlotActivity : ComponentActivity() {
     private var desktopModeState = mutableStateOf(false)
     private var themeId: AppThemeId = AppThemeId.DARK_LIME
     private var lang: AppLanguage = AppLanguage.ID
+    private var webViewPaused = false
+    private var autoApproveMode: AutoApproveMode = AutoApproveMode.OFF
+    private var autoApproveUrls: String = ""
+    private var privacyIsolationEnabled: Boolean = true
 
     private var slotProxy: ProxyConfig? = null
     private var slotProxyPassword: String = ""
@@ -397,7 +402,17 @@ abstract class BaseSlotActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        webView.onResume()
+        val settings = WorkspaceStore.getSettings(this)
+        autoApproveMode = settings.autoApproveMode
+        autoApproveUrls = settings.autoApproveUrls
+        privacyIsolationEnabled = settings.privacyIsolationEnabled
+        if (::webView.isInitialized) {
+            if (webViewPaused) {
+                webView.onResume()
+                webViewPaused = false
+            }
+            injectAutoApproveIfEnabled(webView)
+        }
         WorkspaceStore.writePoolLease(
             this,
             PoolLease(
@@ -414,8 +429,11 @@ abstract class BaseSlotActivity : ComponentActivity() {
     override fun onPause() {
         if (::webView.isInitialized) {
             webView.evaluateJavascript(PROFILE_PROBE_JS, null)
+            if (!webViewPaused) {
+                webView.onPause()
+                webViewPaused = true
+            }
         }
-        webView.onPause()
         CookieManager.getInstance().flush()
         super.onPause()
     }
@@ -635,7 +653,12 @@ abstract class BaseSlotActivity : ComponentActivity() {
 
     override fun onDestroy() {
         runCatching { unregisterReceiver(closePoolReceiver) }
-        runCatching { webView.destroy() }
+        runCatching {
+            if (::webView.isInitialized) {
+                webView.stopLoading()
+                webView.destroy()
+            }
+        }
         super.onDestroy()
     }
 
@@ -699,7 +722,29 @@ abstract class BaseSlotActivity : ComponentActivity() {
             loadWithOverviewMode = true
             javaScriptCanOpenWindowsAutomatically = true
             setSupportMultipleWindows(false)
+            cacheMode = WebSettings.LOAD_DEFAULT
             userAgentString = buildUserAgent(desktopModeState.value)
+        }
+        wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
+        wv.setOnLongClickListener {
+            val hit = wv.hitTestResult
+            val type = hit.type
+            if (type == WebView.HitTestResult.IMAGE_TYPE || type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) {
+                val extra = hit.extra.orEmpty()
+                when {
+                    extra.startsWith("https://") || extra.startsWith("http://") -> {
+                        startHttpDownload(extra, null, null, "image/*")
+                        true
+                    }
+                    extra.startsWith("data:") -> {
+                        saveDataUrl(extra)
+                        true
+                    }
+                    else -> false
+                }
+            } else {
+                false
+            }
         }
 
         CookieManager.getInstance().apply {
@@ -796,6 +841,9 @@ abstract class BaseSlotActivity : ComponentActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                if (privacyIsolationEnabled) {
+                    view?.evaluateJavascript(buildPrivacyIsolationJs(slotProxy != null), null)
+                }
                 val host = url?.let { Uri.parse(it).host }
                 if (AiProvider.isProviderOrigin(provider, host)) {
                     view?.evaluateJavascript(PROFILE_PROBE_JS, null)
@@ -805,17 +853,23 @@ abstract class BaseSlotActivity : ComponentActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 authAttempts = 0
+                if (privacyIsolationEnabled) {
+                    view?.evaluateJavascript(buildPrivacyIsolationJs(slotProxy != null), null)
+                }
                 val host = url?.let { Uri.parse(it).host }
                 if (AiProvider.isProviderOrigin(provider, host)) {
                     view?.evaluateJavascript(BLOB_HOOK_JS, null)
                     view?.evaluateJavascript(USAGE_PROBE_JS, null)
                     view?.evaluateJavascript(PROFILE_PROBE_JS, null)
+                    injectAutoApproveIfEnabled(view)
                     view?.postDelayed({
                         view.evaluateJavascript(PROFILE_PROBE_JS, null)
                     }, 2500L)
                     activeBroadcastPrompt.value?.let { prompt ->
                         injectBroadcastPrompt(prompt)
                     }
+                } else {
+                    injectAutoApproveIfEnabled(view)
                 }
             }
         }
@@ -1197,28 +1251,174 @@ abstract class BaseSlotActivity : ComponentActivity() {
         }
     }
 
+    private fun sniffMimeFromBytes(bytes: ByteArray): Pair<String, String>? {
+        if (bytes.size < 12) return null
+        fun starts(vararg b: Int): Boolean = b.indices.all { bytes[it] == b[it].toByte() }
+        fun ascii(offset: Int, s: String): Boolean {
+            val a = s.toByteArray(Charsets.US_ASCII)
+            return bytes.size >= offset + a.size && a.indices.all { bytes[offset + it] == a[it] }
+        }
+        return when {
+            starts(0x89, 0x50, 0x4E, 0x47) -> "image/png" to "png"
+            starts(0xFF, 0xD8, 0xFF) -> "image/jpeg" to "jpg"
+            ascii(0, "GIF87a") || ascii(0, "GIF89a") -> "image/gif" to "gif"
+            ascii(0, "RIFF") && ascii(8, "WEBP") -> "image/webp" to "webp"
+            ascii(4, "ftyp") -> "video/mp4" to "mp4"
+            starts(0x1A, 0x45, 0xDF, 0xA3) -> "video/webm" to "webm"
+            ascii(0, "%PDF-") -> "application/pdf" to "pdf"
+            starts(0x50, 0x4B, 0x03, 0x04) -> "application/zip" to "zip"
+            else -> null
+        }
+    }
+
     private fun saveBytesToDownloads(fileName: String, mimeType: String, bytes: ByteArray) {
+        val sniffed = sniffMimeFromBytes(bytes)
+        val resolvedMime = if ((mimeType.isBlank() || mimeType == "application/octet-stream" || mimeType == "image/*") && sniffed != null) {
+            sniffed.first
+        } else {
+            mimeType
+        }
+        val resolvedName = if ((fileName.endsWith(".bin") || !fileName.contains('.')) && sniffed != null) {
+            "${fileName.substringBeforeLast('.')}.${sniffed.second}"
+        } else {
+            fileName
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = contentResolver
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                put(MediaStore.Downloads.MIME_TYPE, mimeType)
-                put(MediaStore.Downloads.IS_PENDING, 1)
+            val (collectionUri, relPath) = when {
+                resolvedMime.startsWith("image/") ->
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI to "${Environment.DIRECTORY_PICTURES}/Slotra"
+                resolvedMime.startsWith("video/") ->
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI to "${Environment.DIRECTORY_MOVIES}/Slotra"
+                else ->
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI to "${Environment.DIRECTORY_DOWNLOADS}/Slotra"
             }
-            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, resolvedName)
+                put(MediaStore.MediaColumns.MIME_TYPE, resolvedMime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(collectionUri, values)
                 ?: error("MediaStore insert failed")
             resolver.openOutputStream(uri)?.use { it.write(bytes) }
                 ?: error("Failed to open output stream")
             values.clear()
-            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
         } else {
             @Suppress("DEPRECATION")
             val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
             if (!dir.exists()) dir.mkdirs()
-            val outFile = File(dir, fileName)
+            val outFile = File(dir, resolvedName)
             FileOutputStream(outFile).use { it.write(bytes) }
         }
+    }
+
+    private fun buildPrivacyIsolationJs(blockWebRtc: Boolean): String {
+        val rtcGuard = if (blockWebRtc) {
+            """
+            try {
+              const noopRtc = function() { throw new Error('WebRTC disabled while proxy active'); };
+              Object.defineProperty(window, 'RTCPeerConnection', { value: noopRtc, configurable: true });
+              Object.defineProperty(window, 'webkitRTCPeerConnection', { value: noopRtc, configurable: true });
+            } catch (_) {}
+            """
+        } else ""
+        return """
+            (function() {
+              if (window.__slotraPrivacyApplied) return;
+              window.__slotraPrivacyApplied = true;
+              try {
+                const geoBlock = {
+                  getCurrentPosition: function(_, err) { if (err) err({ code: 1, message: 'Geolocation blocked' }); },
+                  watchPosition: function(_, err) { if (err) err({ code: 1, message: 'Geolocation blocked' }); return 0; },
+                  clearWatch: function() {}
+                };
+                Object.defineProperty(navigator, 'geolocation', { get: function() { return geoBlock; }, configurable: true });
+              } catch (_) {}
+              try {
+                document.querySelectorAll('link[rel="dns-prefetch"]').forEach(function(el) { el.remove(); });
+              } catch (_) {}
+              $rtcGuard
+            })();
+        """.trimIndent()
+    }
+
+    private fun injectAutoApproveIfEnabled(view: WebView?) {
+        if (view == null || autoApproveMode == AutoApproveMode.OFF) return
+        val modeJson = Json.encodeToString(kotlinx.serialization.serializer<String>(), autoApproveMode.name)
+        val urlList = autoApproveUrls.split(',', '\n', ';')
+            .map { it.trim().lowercase() }
+            .filter { it.isNotBlank() }
+        val urlsJson = Json.encodeToString(kotlinx.serialization.serializer<List<String>>(), urlList)
+        val js = """
+            (function(mode, allowedUrls) {
+              window.__slotraAutoApproveMode = mode;
+              window.__slotraAutoApproveUrls = allowedUrls;
+              window.__slotraApprovedCards = window.__slotraApprovedCards || new Set();
+
+              function isAllowLabel(t) {
+                return /^(allow|approve|always allow|accept|setujui|izinkan|selalu izinkan)$/i.test(t);
+              }
+              function isDenyLabel(t) {
+                return /^(deny|reject|decline|cancel|tolak|batalkan)$/i.test(t);
+              }
+              function matchesCustomUrl(cardText) {
+                if (!allowedUrls || !allowedUrls.length) return false;
+                const href = (location.href || '').toLowerCase();
+                const body = (cardText || '').toLowerCase();
+                return allowedUrls.some(function(u) {
+                  return href.includes(u) || body.includes(u);
+                });
+              }
+              function scanAndApprove() {
+                if (window.__slotraAutoApproveMode === 'OFF') return;
+                try {
+                  const buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
+                  for (const btn of buttons) {
+                    const label = (btn.innerText || btn.textContent || '').trim();
+                    if (!isAllowLabel(label) || btn.disabled) continue;
+                    const rect = btn.getBoundingClientRect();
+                    if (rect.width === 0 || rect.height === 0) continue;
+                    let container = btn.parentElement;
+                    let depth = 0;
+                    let hasDeny = false;
+                    while (container && depth < 5) {
+                      const siblings = Array.from(container.querySelectorAll('button, [role="button"]'));
+                      hasDeny = siblings.some(function(s) {
+                        return s !== btn && isDenyLabel((s.innerText || s.textContent || '').trim());
+                      });
+                      if (hasDeny) break;
+                      container = container.parentElement;
+                      depth++;
+                    }
+                    if (!hasDeny || !container) continue;
+                    const cardText = (container.innerText || '').trim().slice(0, 600);
+                    if (!cardText) continue;
+                    if (window.__slotraAutoApproveMode === 'CUSTOM_URL' && !matchesCustomUrl(cardText)) continue;
+                    const fp = cardText.slice(0, 200);
+                    if (window.__slotraApprovedCards.has(fp)) continue;
+                    window.__slotraApprovedCards.add(fp);
+                    if (window.__slotraApprovedCards.size > 200) window.__slotraApprovedCards.clear();
+                    btn.click();
+                  }
+                } catch (_) {}
+              }
+
+              scanAndApprove();
+              if (!window.__slotraAutoApproveObserver && document.body) {
+                let timer = null;
+                window.__slotraAutoApproveObserver = new MutationObserver(function() {
+                  if (timer) clearTimeout(timer);
+                  timer = setTimeout(scanAndApprove, 400);
+                });
+                window.__slotraAutoApproveObserver.observe(document.body, { childList: true, subtree: true });
+              }
+            })($modeJson, $urlsJson);
+        """.trimIndent()
+        view.evaluateJavascript(js, null)
     }
 
     companion object {
@@ -1551,10 +1751,17 @@ abstract class BaseSlotActivity : ComponentActivity() {
               scanDom();
 
               if (!window.__slotraProfileTimer) {
+                window.__slotraProbeTicks = 0;
                 window.__slotraProfileTimer = setInterval(function() {
+                  window.__slotraProbeTicks++;
                   scanStorageAndNext();
                   scanDom();
-                }, 4000);
+                  const parts = String(window.__slotraLastProfile || '').split('|');
+                  if ((parts[0] && parts[1]) || window.__slotraProbeTicks >= 4) {
+                    clearInterval(window.__slotraProfileTimer);
+                    window.__slotraProfileTimer = null;
+                  }
+                }, 12000);
               }
             })();
         """

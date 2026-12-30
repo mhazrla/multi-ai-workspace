@@ -42,6 +42,7 @@ import id.workspace.multiai.BuildConfig
 import id.workspace.multiai.core.AppLanguage
 import id.workspace.multiai.core.AppSettings
 import id.workspace.multiai.core.AppThemeId
+import id.workspace.multiai.core.AutoApproveMode
 import id.workspace.multiai.core.IpCheckResult
 import id.workspace.multiai.core.LayoutMode
 import id.workspace.multiai.core.ProxyConfig
@@ -77,7 +78,9 @@ fun SettingsScreen(
     onToggleKeepAlive: (Boolean) -> Unit,
     onOpenBatteryOptimization: () -> Unit,
     onOpenApiKeyVault: () -> Unit,
-    onUpdateTalkConfig: (TalkServerConfig) -> Unit
+    onUpdateTalkConfig: (TalkServerConfig) -> Unit,
+    onUpdateAutoApprove: (AutoApproveMode, String) -> Unit,
+    onTogglePrivacyIsolation: (Boolean) -> Unit
 ) {
     val lang = settings.language
     val scope = rememberCoroutineScope()
@@ -85,6 +88,7 @@ fun SettingsScreen(
     var showIpUrlDialog by remember { mutableStateOf(false) }
     var showManifestUrlDialog by remember { mutableStateOf(false) }
     var showTalkConfigDialog by remember { mutableStateOf(false) }
+    var showAutoApproveDialog by remember { mutableStateOf(false) }
     var talkTestResult by remember { mutableStateOf<String?>(null) }
 
     Column(
@@ -217,6 +221,46 @@ fun SettingsScreen(
             )
         }
 
+        SettingsGroupCard(title = Strings.tr(lang, "Otomasi & Privasi", "Automation & Privacy")) {
+            val approveSummary = when (settings.autoApproveMode) {
+                AutoApproveMode.OFF -> Strings.tr(lang, "Mati", "Off")
+                AutoApproveMode.ALL -> Strings.tr(lang, "Semua (ALL)", "All cards (ALL)")
+                AutoApproveMode.CUSTOM_URL -> Strings.tr(
+                    lang,
+                    "Custom URL (${settings.autoApproveUrls.ifBlank { "-" }})",
+                    "Custom URL (${settings.autoApproveUrls.ifBlank { "-" }})"
+                )
+            }
+            GroupedListItem(
+                headline = Strings.tr(lang, "Auto-Approve Kartu Izin", "Auto-Approve Permission Cards"),
+                supporting = approveSummary,
+                leading = { Icon(AppIcons.Check, contentDescription = null) },
+                trailing = { Icon(AppIcons.ChevronRight, contentDescription = null) },
+                onClick = { showAutoApproveDialog = true }
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+            ListItem(
+                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                headlineContent = { Text(Strings.tr(lang, "Privacy Isolation", "Privacy Isolation")) },
+                supportingContent = {
+                    Text(
+                        Strings.tr(
+                            lang,
+                            "Blokir Geolocation & kebocoran WebRTC saat proxy aktif",
+                            "Block Geolocation & WebRTC IP leak while proxy is active"
+                        )
+                    )
+                },
+                leadingContent = { Icon(AppIcons.Globe, contentDescription = null) },
+                trailingContent = {
+                    Switch(
+                        checked = settings.privacyIsolationEnabled,
+                        onCheckedChange = onTogglePrivacyIsolation
+                    )
+                }
+            )
+        }
+
         SettingsGroupCard(title = Strings.powerSection(lang)) {
             ListItem(
                 colors = ListItemDefaults.colors(containerColor = Color.Transparent),
@@ -320,6 +364,67 @@ fun SettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showIpUrlDialog = false }) { Text(Strings.cancel(lang)) }
+            }
+        )
+    }
+
+    if (showAutoApproveDialog) {
+        var pickedMode by remember(settings.autoApproveMode) { mutableStateOf(settings.autoApproveMode) }
+        var customUrls by remember(settings.autoApproveUrls) { mutableStateOf(settings.autoApproveUrls) }
+        AlertDialog(
+            onDismissRequest = { showAutoApproveDialog = false },
+            title = { Text(Strings.tr(lang, "Auto-Approve Kartu Izin", "Auto-Approve Cards")) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(
+                            AutoApproveMode.OFF to Strings.tr(lang, "Mati", "Off"),
+                            AutoApproveMode.ALL to Strings.tr(lang, "Semua (ALL)", "All"),
+                            AutoApproveMode.CUSTOM_URL to "Custom URL"
+                        ).forEach { (mode, label) ->
+                            FilterChip(
+                                selected = pickedMode == mode,
+                                onClick = { pickedMode = mode },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+                    if (pickedMode == AutoApproveMode.CUSTOM_URL) {
+                        OutlinedTextField(
+                            value = customUrls,
+                            onValueChange = { customUrls = it },
+                            label = { Text(Strings.tr(lang, "Daftar URL / Domain", "Allowed URLs / Domains")) },
+                            placeholder = { Text("muse.ai, docs.google.com, github.com") },
+                            minLines = 2,
+                            maxLines = 4,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    } else if (pickedMode == AutoApproveMode.ALL) {
+                        Text(
+                            Strings.tr(
+                                lang,
+                                "Semua kartu Allow/Setujui yang terdeteksi akan disetujui otomatis.",
+                                "All detected Allow/Approve cards will be accepted automatically."
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onUpdateAutoApprove(pickedMode, customUrls.trim())
+                        showAutoApproveDialog = false
+                    }
+                ) { Text(Strings.save(lang)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAutoApproveDialog = false }) { Text(Strings.cancel(lang)) }
             }
         )
     }

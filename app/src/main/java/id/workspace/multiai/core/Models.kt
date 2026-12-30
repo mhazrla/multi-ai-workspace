@@ -23,6 +23,11 @@ enum class LayoutMode {
 }
 
 @Serializable
+enum class AutoApproveMode {
+    OFF, ALL, CUSTOM_URL
+}
+
+@Serializable
 enum class ProxyProtocol {
     HTTP, SOCKS5
 }
@@ -154,5 +159,8 @@ data class AppSettings(
     val globalProxy: ProxyConfig = ProxyConfig(),
     val ipCheckUrl: String = "",
     val updateManifestUrl: String = "https://github.com/mhazrla/slotra/releases/latest/download/update.json",
-    val talkConfig: TalkServerConfig = TalkServerConfig()
+    val talkConfig: TalkServerConfig = TalkServerConfig(),
+    val autoApproveMode: AutoApproveMode = AutoApproveMode.OFF,
+    val autoApproveUrls: String = "",
+    val privacyIsolationEnabled: Boolean = true
 )

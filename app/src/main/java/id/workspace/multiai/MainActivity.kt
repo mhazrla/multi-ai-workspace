@@ -686,6 +686,20 @@ class MainActivity : ComponentActivity() {
                                         }
                                     },
                                     onOpenApiKeyVault = { subScreen = SubScreen.API_VAULT },
+                                    onUpdateAutoApprove = { mode, urls ->
+                                        scope.launch {
+                                            WorkspaceStore.updateSettings(this@MainActivity) {
+                                                it.copy(autoApproveMode = mode, autoApproveUrls = urls)
+                                            }
+                                        }
+                                    },
+                                    onTogglePrivacyIsolation = { enabled ->
+                                        scope.launch {
+                                            WorkspaceStore.updateSettings(this@MainActivity) {
+                                                it.copy(privacyIsolationEnabled = enabled)
+                                            }
+                                        }
+                                    },
                                     onUpdateTalkConfig = { newCfg ->
                                         scope.launch {
                                             val tok = SecureVault.decrypt(newCfg.encryptedToken)
