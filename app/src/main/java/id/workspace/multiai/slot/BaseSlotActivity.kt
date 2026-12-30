@@ -1,0 +1,730 @@
+package id.workspace.multiai.slot
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.AlertDialog
+import android.app.DownloadManager
+import android.content.BroadcastReceiver
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.net.http.SslError
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
+import android.util.Base64
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.DownloadListener
+import android.webkit.PermissionRequest
+import android.webkit.SslErrorHandler
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import id.workspace.multiai.MainActivity
+import id.workspace.multiai.core.AiProvider
+import id.workspace.multiai.core.AppLanguage
+import id.workspace.multiai.core.AppThemeId
+import id.workspace.multiai.core.DownloadEntry
+import id.workspace.multiai.core.PoolLease
+import id.workspace.multiai.core.PoolManager
+import id.workspace.multiai.core.Strings
+import id.workspace.multiai.core.WorkspaceStore
+import id.workspace.multiai.ui.components.AppIcons
+import id.workspace.multiai.ui.theme.WorkspaceTheme
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.UUID
+import kotlin.math.roundToInt
+import kotlin.system.exitProcess
+
+abstract class BaseSlotActivity : ComponentActivity() {
+    abstract val poolIndex: Int
+
+    private lateinit var webView: WebView
+    private var slotId: String = "muse_1"
+    private var provider: AiProvider = AiProvider.MUSE
+    private var slotName: String = "Muse 1"
+    private var desktopModeState = mutableStateOf(false)
+    private var themeId: AppThemeId = AppThemeId.DARK_LIME
+    private var lang: AppLanguage = AppLanguage.ID
+
+    private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingWebPermissionRequest: PermissionRequest? = null
+
+    private var blobFileName: String = "download.bin"
+    private var blobMimeType: String = "application/octet-stream"
+    private var blobBuffer: ByteArrayOutputStream? = null
+
+    private val fileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val callback = fileUploadCallback
+        fileUploadCallback = null
+        if (callback == null) return@registerForActivityResult
+        val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+        callback.onReceiveValue(uris)
+    }
+
+    private val mediaPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val req = pendingWebPermissionRequest
+        pendingWebPermissionRequest = null
+        if (req == null) return@registerForActivityResult
+        val allGranted = grants.values.all { it }
+        if (allGranted) {
+            req.grant(req.resources)
+        } else {
+            req.deny()
+        }
+    }
+
+    private val closePoolReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != PoolManager.ACTION_CLOSE_POOL) return
+            val targetPool = intent.getIntExtra(PoolManager.EXTRA_POOL_INDEX, -1)
+            if (targetPool == poolIndex) {
+                terminatePoolProcess()
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        slotId = intent.getStringExtra(PoolManager.EXTRA_SLOT_ID) ?: "muse_1"
+        provider = AiProvider.fromId(intent.getStringExtra(PoolManager.EXTRA_PROVIDER_ID))
+        slotName = intent.getStringExtra(PoolManager.EXTRA_SLOT_NAME) ?: provider.displayName
+        desktopModeState.value = intent.getBooleanExtra(PoolManager.EXTRA_DESKTOP_MODE, false)
+        themeId = runCatching {
+            AppThemeId.valueOf(intent.getStringExtra(PoolManager.EXTRA_THEME_ID) ?: "")
+        }.getOrDefault(AppThemeId.DARK_LIME)
+        lang = runCatching {
+            AppLanguage.valueOf(intent.getStringExtra(PoolManager.EXTRA_LANG) ?: "")
+        }.getOrDefault(AppLanguage.ID)
+
+        val resetData = intent.getBooleanExtra(PoolManager.EXTRA_RESET_DATA, false)
+        if (resetData) {
+            wipeSlotDirectory(slotId)
+        }
+
+        // Must be called before any WebView instance is created in this process
+        runCatching { WebView.setDataDirectorySuffix(slotId) }
+
+        registerCloseReceiver()
+        setupBackNavigation()
+
+        val root = FrameLayout(this)
+        webView = WebView(this)
+        configureWebView(webView)
+        root.addView(
+            webView,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        val overlay = ComposeView(this).apply {
+            setContent {
+                WorkspaceTheme(themeId = themeId) {
+                    FloatingAssistPill(
+                        slotName = slotName,
+                        desktopMode = desktopModeState.value,
+                        lang = lang,
+                        onReload = { webView.reload() },
+                        onToggleDesktop = { toggleDesktopMode() },
+                        onReturnDashboard = { returnToDashboard() },
+                        onCloseFreeRam = {
+                            WorkspaceStore.clearPoolLease(this@BaseSlotActivity, poolIndex)
+                            terminatePoolProcess()
+                        }
+                    )
+                }
+            }
+        }
+        root.addView(
+            overlay,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        setContentView(root)
+
+        webView.loadUrl(provider.homeUrl)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        webView.onResume()
+        WorkspaceStore.writePoolLease(
+            this,
+            PoolLease(
+                poolIndex = poolIndex,
+                slotId = slotId,
+                providerId = provider.id,
+                slotName = slotName,
+                startedAt = System.currentTimeMillis(),
+                lastActiveAt = System.currentTimeMillis()
+            )
+        )
+    }
+
+    override fun onPause() {
+        webView.onPause()
+        CookieManager.getInstance().flush()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        runCatching { unregisterReceiver(closePoolReceiver) }
+        super.onDestroy()
+    }
+
+    private fun registerCloseReceiver() {
+        val filter = IntentFilter(PoolManager.ACTION_CLOSE_POOL)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(closePoolReceiver, filter, RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(closePoolReceiver, filter)
+        }
+    }
+
+    private fun setupBackNavigation() {
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (::webView.isInitialized && webView.canGoBack()) {
+                    webView.goBack()
+                } else {
+                    returnToDashboard()
+                }
+            }
+        })
+    }
+
+    private fun returnToDashboard() {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(intent)
+    }
+
+    private fun terminatePoolProcess() {
+        runCatching { CookieManager.getInstance().flush() }
+        finishAndRemoveTask()
+        exitProcess(0)
+    }
+
+    private fun wipeSlotDirectory(targetSlotId: String) {
+        val dataDir = applicationInfo.dataDir
+        val webViewDir = File(dataDir, "app_webview_$targetSlotId")
+        if (webViewDir.exists()) {
+            webViewDir.deleteRecursively()
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun configureWebView(wv: WebView) {
+        wv.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = true
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            allowFileAccess = false
+            allowContentAccess = true
+            safeBrowsingEnabled = true
+            builtInZoomControls = true
+            displayZoomControls = false
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            javaScriptCanOpenWindowsAutomatically = true
+            setSupportMultipleWindows(false)
+            userAgentString = buildUserAgent(desktopModeState.value)
+        }
+
+        CookieManager.getInstance().apply {
+            setAcceptCookie(true)
+            setAcceptThirdPartyCookies(wv, true)
+        }
+
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            WebViewCompat.addWebMessageListener(
+                wv,
+                "WorkspaceBlobBridge",
+                provider.originRules
+            ) { _, message, sourceOrigin, _, _ ->
+                if (!AiProvider.isProviderOrigin(provider, sourceOrigin.host)) return@addWebMessageListener
+                handleBlobMessage(message.data ?: return@addWebMessageListener)
+            }
+        }
+
+        wv.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val uri = request?.url ?: return false
+                val scheme = uri.scheme?.lowercase() ?: return false
+                if (scheme == "http" || scheme == "https") {
+                    if (AiProvider.isHostAllowed(provider, uri.host)) {
+                        return false
+                    }
+                    openExternal(uri)
+                    return true
+                }
+                if (scheme == "about" || scheme == "blob" || scheme == "data") {
+                    return false
+                }
+                openExternal(uri)
+                return true
+            }
+
+            override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
+                handler?.cancel()
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                val host = url?.let { Uri.parse(it).host }
+                if (AiProvider.isProviderOrigin(provider, host)) {
+                    view?.evaluateJavascript(BLOB_HOOK_JS, null)
+                }
+            }
+        }
+
+        wv.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?
+            ): Boolean {
+                fileUploadCallback?.onReceiveValue(null)
+                fileUploadCallback = filePathCallback
+                val intent = fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                }
+                return try {
+                    fileChooserLauncher.launch(intent)
+                    true
+                } catch (_: Exception) {
+                    fileUploadCallback = null
+                    false
+                }
+            }
+
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                if (request == null) return
+                val originHost = request.origin?.host
+                if (!AiProvider.isProviderOrigin(provider, originHost)) {
+                    request.deny()
+                    return
+                }
+                runOnUiThread {
+                    AlertDialog.Builder(this@BaseSlotActivity)
+                        .setTitle(Strings.tr(lang, "Izin Kamera / Mikrofon", "Camera / Microphone Permission"))
+                        .setMessage(
+                            Strings.tr(
+                                lang,
+                                "Situs $originHost meminta akses kamera/mikrofon. Izinkan?",
+                                "Site $originHost requests camera/microphone access. Allow?"
+                            )
+                        )
+                        .setPositiveButton(Strings.confirm(lang)) { _, _ ->
+                            grantMediaPermissions(request)
+                        }
+                        .setNegativeButton(Strings.cancel(lang)) { _, _ ->
+                            request.deny()
+                        }
+                        .setOnCancelListener { request.deny() }
+                        .show()
+                }
+            }
+        }
+
+        wv.setDownloadListener(DownloadListener { url, userAgent, contentDisposition, mimetype, contentLength ->
+            if (url.startsWith("http://") || url.startsWith("https://")) {
+                startHttpDownload(url, userAgent, contentDisposition, mimetype, contentLength)
+            } else if (url.startsWith("blob:") || url.startsWith("data:")) {
+                val safeUrl = Json.encodeToString(kotlinx.serialization.serializer<String>(), url)
+                val safeMime = Json.encodeToString(kotlinx.serialization.serializer<String>(), mimetype ?: "application/octet-stream")
+                wv.evaluateJavascript("window.__wsFetchBlob && window.__wsFetchBlob($safeUrl, $safeMime);", null)
+            }
+        })
+    }
+
+    private fun grantMediaPermissions(request: PermissionRequest) {
+        val needed = mutableListOf<String>()
+        if (PermissionRequest.RESOURCE_AUDIO_CAPTURE in request.resources &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (PermissionRequest.RESOURCE_VIDEO_CAPTURE in request.resources &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(Manifest.permission.CAMERA)
+        }
+        if (needed.isEmpty()) {
+            request.grant(request.resources)
+        } else {
+            pendingWebPermissionRequest = request
+            mediaPermissionLauncher.launch(needed.toTypedArray())
+        }
+    }
+
+    private fun toggleDesktopMode() {
+        val next = !desktopModeState.value
+        desktopModeState.value = next
+        webView.settings.userAgentString = buildUserAgent(next)
+        webView.reload()
+    }
+
+    private fun buildUserAgent(desktop: Boolean): String {
+        if (desktop) {
+            return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        }
+        val base = WebSettings.getDefaultUserAgent(this)
+        return base.replace("; wv)", ")").replace("; wv;", ";").replace(" wv)", ")")
+    }
+
+    private fun openExternal(uri: Uri) {
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        }
+    }
+
+    private fun startHttpDownload(
+        url: String,
+        userAgent: String?,
+        contentDisposition: String?,
+        mimeType: String?,
+        contentLength: Long
+    ) {
+        val fileName = android.webkit.URLUtil.guessFileName(url, contentDisposition, mimeType)
+        runCatching {
+            val req = DownloadManager.Request(Uri.parse(url)).apply {
+                setMimeType(mimeType)
+                addRequestHeader("User-Agent", userAgent ?: buildUserAgent(desktopModeState.value))
+                CookieManager.getInstance().getCookie(url)?.let { addRequestHeader("Cookie", it) }
+                setTitle(fileName)
+                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+            }
+            val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
+            dm.enqueue(req)
+            WorkspaceStore.appendDownload(
+                this,
+                DownloadEntry(
+                    id = UUID.randomUUID().toString(),
+                    slotId = slotId,
+                    fileName = fileName,
+                    mimeType = mimeType ?: "application/octet-stream",
+                    sizeBytes = contentLength.coerceAtLeast(0L),
+                    timestamp = System.currentTimeMillis(),
+                    success = true
+                )
+            )
+            Toast.makeText(this, "Downloading $fileName", Toast.LENGTH_SHORT).show()
+        }.onFailure { err ->
+            WorkspaceStore.appendDownload(
+                this,
+                DownloadEntry(
+                    id = UUID.randomUUID().toString(),
+                    slotId = slotId,
+                    fileName = fileName,
+                    mimeType = mimeType ?: "application/octet-stream",
+                    sizeBytes = 0L,
+                    timestamp = System.currentTimeMillis(),
+                    success = false,
+                    note = err.message ?: "error"
+                )
+            )
+        }
+    }
+
+    private fun handleBlobMessage(raw: String) {
+        val obj = runCatching { Json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return
+        when (obj["type"]?.jsonPrimitive?.content) {
+            "begin" -> {
+                blobFileName = obj["name"]?.jsonPrimitive?.content ?: "download.bin"
+                blobMimeType = obj["mime"]?.jsonPrimitive?.content ?: "application/octet-stream"
+                blobBuffer = ByteArrayOutputStream()
+            }
+            "chunk" -> {
+                val b64 = obj["data"]?.jsonPrimitive?.content ?: return
+                val bytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull() ?: return
+                blobBuffer?.write(bytes)
+            }
+            "finish" -> {
+                val bytes = blobBuffer?.toByteArray() ?: return
+                blobBuffer = null
+                saveBlobToDownloads(blobFileName, blobMimeType, bytes)
+            }
+            "error" -> {
+                blobBuffer = null
+                val reason = obj["message"]?.jsonPrimitive?.content ?: "blob error"
+                WorkspaceStore.appendDownload(
+                    this,
+                    DownloadEntry(
+                        id = UUID.randomUUID().toString(),
+                        slotId = slotId,
+                        fileName = blobFileName,
+                        mimeType = blobMimeType,
+                        sizeBytes = 0L,
+                        timestamp = System.currentTimeMillis(),
+                        success = false,
+                        note = reason
+                    )
+                )
+            }
+        }
+    }
+
+    private fun saveBlobToDownloads(fileName: String, mimeType: String, bytes: ByteArray) {
+        val resolver = contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+            put(MediaStore.Downloads.MIME_TYPE, mimeType)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+        }
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return
+        runCatching {
+            resolver.openOutputStream(uri)?.use { it.write(bytes) }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            }
+            WorkspaceStore.appendDownload(
+                this,
+                DownloadEntry(
+                    id = UUID.randomUUID().toString(),
+                    slotId = slotId,
+                    fileName = fileName,
+                    mimeType = mimeType,
+                    sizeBytes = bytes.size.toLong(),
+                    timestamp = System.currentTimeMillis(),
+                    success = true
+                )
+            )
+            runOnUiThread {
+                Toast.makeText(this, "Saved $fileName", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    companion object {
+        private const val BLOB_HOOK_JS = """
+            (function() {
+              if (window.__wsFetchBlob) return;
+              window.__wsFetchBlob = async function(url, mime) {
+                try {
+                  if (!window.WorkspaceBlobBridge) return;
+                  const res = await fetch(url);
+                  const buf = await res.arrayBuffer();
+                  const bytes = new Uint8Array(buf);
+                  const name = 'export-' + Date.now() + '.bin';
+                  window.WorkspaceBlobBridge.postMessage(JSON.stringify({type:'begin', name:name, mime:mime||'application/octet-stream'}));
+                  const chunk = 65536;
+                  for (let i = 0; i < bytes.length; i += chunk) {
+                    const slice = bytes.subarray(i, i + chunk);
+                    let bin = '';
+                    for (let j = 0; j < slice.length; j++) bin += String.fromCharCode(slice[j]);
+                    window.WorkspaceBlobBridge.postMessage(JSON.stringify({type:'chunk', data:btoa(bin)}));
+                  }
+                  window.WorkspaceBlobBridge.postMessage(JSON.stringify({type:'finish'}));
+                } catch (e) {
+                  if (window.WorkspaceBlobBridge) {
+                    window.WorkspaceBlobBridge.postMessage(JSON.stringify({type:'error', message:String(e)}));
+                  }
+                }
+              };
+            })();
+        """
+    }
+}
+
+@Composable
+private fun FloatingAssistPill(
+    slotName: String,
+    desktopMode: Boolean,
+    lang: AppLanguage,
+    onReload: () -> Unit,
+    onToggleDesktop: () -> Unit,
+    onReturnDashboard: () -> Unit,
+    onCloseFreeRam: () -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+    var offsetX by remember { mutableFloatStateOf(24f) }
+    var offsetY by remember { mutableFloatStateOf(160f) }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
+                .pointerInput(Unit) {
+                    detectDragGestures { change, dragAmount ->
+                        change.consume()
+                        offsetX += dragAmount.x
+                        offsetY += dragAmount.y
+                    }
+                },
+            horizontalAlignment = Alignment.Start
+        ) {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                modifier = Modifier
+                    .border(
+                        1.dp,
+                        MaterialTheme.colorScheme.outline,
+                        RoundedCornerShape(24.dp)
+                    )
+                    .clip(RoundedCornerShape(24.dp))
+                    .clickable { expanded = !expanded }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(MaterialTheme.colorScheme.primary)
+                    )
+                    Text(
+                        text = slotName,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Icon(
+                        imageVector = if (expanded) AppIcons.Close else AppIcons.MoreVert,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+
+            AnimatedVisibility(visible = expanded) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.95f),
+                    modifier = Modifier
+                        .padding(top = 8.dp)
+                        .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(16.dp))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        PillMenuItem(AppIcons.Refresh, Strings.reload(lang)) {
+                            expanded = false; onReload()
+                        }
+                        PillMenuItem(
+                            AppIcons.Desktop,
+                            "${Strings.desktopMode(lang)}: ${if (desktopMode) "ON" else "OFF"}"
+                        ) {
+                            expanded = false; onToggleDesktop()
+                        }
+                        PillMenuItem(AppIcons.Account, Strings.backToDashboard(lang)) {
+                            expanded = false; onReturnDashboard()
+                        }
+                        PillMenuItem(AppIcons.Power, Strings.closeAndFreeRam(lang)) {
+                            expanded = false; onCloseFreeRam()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PillMenuItem(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.size(18.dp)
+        )
+        Text(
+            text = label,
+            color = MaterialTheme.colorScheme.onSurface,
+            fontSize = 13.sp
+        )
+    }
+}
