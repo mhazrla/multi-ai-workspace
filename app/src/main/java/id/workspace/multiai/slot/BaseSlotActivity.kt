@@ -402,16 +402,18 @@ abstract class BaseSlotActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        val settings = WorkspaceStore.getSettings(this)
-        autoApproveMode = settings.autoApproveMode
-        autoApproveUrls = settings.autoApproveUrls
-        privacyIsolationEnabled = settings.privacyIsolationEnabled
-        if (::webView.isInitialized) {
-            if (webViewPaused) {
-                webView.onResume()
-                webViewPaused = false
+        if (::webView.isInitialized && webViewPaused) {
+            webView.onResume()
+            webViewPaused = false
+        }
+        lifecycleScope.launch {
+            val settings = WorkspaceStore.getSettings(this@BaseSlotActivity)
+            autoApproveMode = settings.autoApproveMode
+            autoApproveUrls = settings.autoApproveUrls
+            privacyIsolationEnabled = settings.privacyIsolationEnabled
+            if (::webView.isInitialized) {
+                injectAutoApproveIfEnabled(webView)
             }
-            injectAutoApproveIfEnabled(webView)
         }
         WorkspaceStore.writePoolLease(
             this,

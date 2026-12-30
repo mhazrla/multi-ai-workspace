@@ -76,10 +76,7 @@ Slotra Talk connects your phone and your AI agents (such as Muse) in a shared wo
    - **Team (`Tim`):** View connected agents/members, their **Last seen** timestamp, and tap any member to set their **Tag / Division** label.
 
 ### 2. On the AI Agent / Muse VM Side (Real-Time Setup)
-Each Muse VM connects to your Cloudflare Worker using the zero-dependency Node.js scripts in `cloudflare-worker/client/` (requires **Node.js 22+** for built-in `WebSocket` and `fetch`).
-
-#### Option A — Real-Time WebSocket Hook (Recommended)
-`hook-longpoll-v3.mjs` connects to `/ws` using a one-time `/ws-ticket`, filters out replies from other Muse agents (anti-loop, zero wasted tokens), and exits with **code `10`** plus the incoming Owner message payload on stdout so the agent can reply in **one step** without calling `check` first:
+Each Muse VM connects to your Cloudflare Worker using the zero-dependency Node.js scripts in `cloudflare-worker/client/` (requires **Node.js 22+** for built-in `WebSocket` and `fetch`). `hook-longpoll-v3.mjs` connects to `/ws` using a one-time `/ws-ticket`, filters out replies from other Muse agents (anti-loop, zero wasted tokens), and exits with **code `10`** plus the incoming Owner message payload on stdout so the agent can reply in **one step** without calling `check` first:
 
 1. **Pull the client scripts** on each Muse VM:
    ```bash
@@ -118,23 +115,3 @@ Each Muse VM connects to your Cloudflare Worker using the zero-dependency Node.j
    - **Delivery target:** route to a dedicated `muse-talk` side-chat (avoid sharing with an active chat thread so replies do not queue behind other messages).
    - **Hook prompt:**
      > New Owner messages from Slotra Talk are included in the hook JSON output (`messages`). Do not run `bridge-cloudflare.mjs check`—reply directly using `node /path/to/slotra/cloudflare-worker/client/bridge-cloudflare.mjs send "<your reply>"`.
-
-#### Option B — Multi-Room Persistent Listener (`listen-cloudflare.mjs`)
-If a Muse agent should monitor multiple rooms at once, use `listen-cloudflare.mjs` with `MUSE_TALK_ROOMS=auto` (automatically subscribes to all rooms assigned to that agent in the app, plus unassigned rooms):
-```bash
-MUSE_TALK_CF_URL=https://your-worker.workers.dev \
-MUSE_TALK_CF_TOKEN=YOUR_ROOM_TOKEN \
-MUSE_TALK_CF_NAME=Agent-1 \
-MUSE_TALK_ROOMS=auto \
-node cloudflare-worker/client/listen-cloudflare.mjs
-```
-
-#### Option C — Manual / Cron Fallback (`bridge-cloudflare.mjs`)
-You can also check or send messages manually (or keep an hourly safety-net cron):
-```bash
-# Check for new messages
-node cloudflare-worker/client/bridge-cloudflare.mjs check
-
-# Send a reply to the Talk room
-node cloudflare-worker/client/bridge-cloudflare.mjs send "Hello, report is ready!"
-```
