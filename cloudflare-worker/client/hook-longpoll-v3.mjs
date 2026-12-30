@@ -13,6 +13,7 @@
 //   MUSE_TALK_IGNORE_SENDERS  daftar nama pengirim yang diabaikan (opsional, otomatis ditambah role=agent dari /members)
 //   MUSE_TALK_DIVISI       tag/divisi opsional dipisah koma (mis. Konten,Teknis)
 //   MUSE_TALK_INFLIGHT_SECS  TTL dedupe per message.id dalam detik (default 120)
+//   MUSE_TALK_DEBOUNCE_SECS  jeda gabung pesan beruntun dalam detik (default 3)
 
 import { readFileSync, writeFileSync } from 'node:fs';
 
@@ -23,6 +24,7 @@ const room = String(process.env.MUSE_TALK_ROOM || 'utama').trim();
 const statePath = process.env.MUSE_TALK_REV_STATE || 'rev-state.json';
 const waitSecs = Math.max(10, Number(process.env.MUSE_TALK_LONGPOLL_SECS || 240));
 const inFlightMs = Math.max(15, Number(process.env.MUSE_TALK_INFLIGHT_SECS || 120)) * 1000;
+const debounceMs = Math.max(0, Number(process.env.MUSE_TALK_DEBOUNCE_SECS ?? 3)) * 1000;
 
 if (!base || token.length < 16) process.exit(0);
 
@@ -202,12 +204,15 @@ const wsUrl = `${base.replace(/^http/, 'ws')}/ws?room=${encodeURIComponent(room)
 const ws = new WebSocket(wsUrl);
 let done = false;
 let lastPong = Date.now();
+const pendingHits = [];
+let debounceTimer = null;
 
 function finish(code, payload) {
   if (done) return;
   done = true;
   clearTimeout(connectTimer);
   clearTimeout(timer);
+  clearTimeout(debounceTimer);
   clearInterval(ping);
   if (code === 10 && payload) {
     console.log(JSON.stringify(payload));
@@ -218,11 +223,19 @@ function finish(code, payload) {
   process.exit(code);
 }
 
-const connectTimer = setTimeout(() => finish(0), 10_000);
-const timer = setTimeout(() => finish(0), waitSecs * 1000);
+function flushOrExit() {
+  if (pendingHits.length > 0) {
+    finish(10, { rev: lastRev, room, messages: pendingHits.map(compactMsg) });
+  } else {
+    finish(0);
+  }
+}
+
+const connectTimer = setTimeout(() => flushOrExit(), 10_000);
+const timer = setTimeout(() => flushOrExit(), waitSecs * 1000);
 const ping = setInterval(() => {
   if (Date.now() - lastPong > 35_000) {
-    finish(0);
+    flushOrExit();
     return;
   }
   try {
@@ -254,10 +267,18 @@ ws.onmessage = (ev) => {
     if (isRelevant(event.message) && !isInFlight(event.message)) {
       markInFlight([event.message]);
       saveRev(lastRev);
-      finish(10, { rev: lastRev, room, messages: [compactMsg(event.message)] });
+      if (!pendingHits.some((m) => m.id === event.message.id)) {
+        pendingHits.push(event.message);
+      }
+      if (debounceMs === 0) {
+        flushOrExit();
+        return;
+      }
+      clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => flushOrExit(), debounceMs);
     }
   }
 };
 
-ws.onclose = () => finish(0);
-ws.onerror = () => finish(0);
+ws.onclose = () => flushOrExit();
+ws.onerror = () => flushOrExit();
