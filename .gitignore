@@ -17,6 +17,7 @@ cloudflare-worker/wrangler.toml
 cloudflare-worker/.dev.vars
 .env
 .env.*
+!.env.example
 *.pem
 *.p12
 *.key
