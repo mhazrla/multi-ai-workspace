@@ -496,12 +496,16 @@ fun TalkScreen(
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        TextButton(
-                            onClick = { showTagPicker = !showTagPicker },
-                            modifier = Modifier.size(38.dp)
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .clickable { showTagPicker = !showTagPicker }
                         ) {
                             Text(
                                 text = "@",
+                                fontSize = 18.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = if (showTagPicker) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                             )
