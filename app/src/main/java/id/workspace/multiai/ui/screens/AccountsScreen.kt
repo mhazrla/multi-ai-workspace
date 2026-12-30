@@ -54,10 +54,14 @@ import id.workspace.multiai.core.AiProvider
 import id.workspace.multiai.core.AppLanguage
 import id.workspace.multiai.core.AppSettings
 import id.workspace.multiai.core.LayoutMode
+import id.workspace.multiai.core.NetworkUtils
 import id.workspace.multiai.core.PoolLease
+import id.workspace.multiai.core.ProxyConfig
 import id.workspace.multiai.core.SlotItem
+import id.workspace.multiai.core.SlotProxyMode
 import id.workspace.multiai.core.Strings
 import id.workspace.multiai.ui.components.AppIcons
+import id.workspace.multiai.ui.components.ProxyConfigDialog
 import id.workspace.multiai.ui.theme.LocalWorkspacePalette
 
 private val AvatarColors = listOf(
@@ -82,6 +86,7 @@ fun AccountsScreen(
     onRenameSlot: (SlotItem, String) -> Unit,
     onCycleAvatarColor: (SlotItem) -> Unit,
     onToggleDesktopMode: (SlotItem) -> Unit,
+    onUpdateSlotProxy: (SlotItem, SlotProxyMode, ProxyConfig) -> Unit,
     onFreeRamSlot: (Int) -> Unit,
     onResetSlot: (SlotItem) -> Unit,
     onRemoveSlot: (SlotItem) -> Unit
@@ -96,6 +101,7 @@ fun AccountsScreen(
 
     var sheetSlot by remember { mutableStateOf<SlotItem?>(null) }
     var renameTarget by remember { mutableStateOf<SlotItem?>(null) }
+    var proxyTarget by remember { mutableStateOf<SlotItem?>(null) }
     var resetTarget by remember { mutableStateOf<SlotItem?>(null) }
 
     Column(
@@ -154,9 +160,12 @@ fun AccountsScreen(
                 modifier = Modifier.fillMaxSize()
             ) {
                 items(providerSlots, key = { it.slotId }) { slot ->
+                    val effectiveProxy = NetworkUtils.resolveEffectiveProxy(slot, settings)
+                    val proxyBadge = effectiveProxy?.shortLabel() ?: Strings.noProxy(lang)
                     SlotCard(
                         slot = slot,
                         isLive = liveMap.containsKey(slot.slotId),
+                        proxyLabel = proxyBadge,
                         lang = lang,
                         statusColor = if (liveMap.containsKey(slot.slotId)) palette.statusOk else palette.textSecondary,
                         onClick = { onOpenSlot(slot) },
@@ -176,9 +185,12 @@ fun AccountsScreen(
                 modifier = Modifier.fillMaxSize()
             ) {
                 items(providerSlots, key = { it.slotId }) { slot ->
+                    val effectiveProxy = NetworkUtils.resolveEffectiveProxy(slot, settings)
+                    val proxyBadge = effectiveProxy?.shortLabel() ?: Strings.noProxy(lang)
                     SlotCard(
                         slot = slot,
                         isLive = liveMap.containsKey(slot.slotId),
+                        proxyLabel = proxyBadge,
                         lang = lang,
                         statusColor = if (liveMap.containsKey(slot.slotId)) palette.statusOk else palette.textSecondary,
                         onClick = { onOpenSlot(slot) },
@@ -204,6 +216,14 @@ fun AccountsScreen(
                     modifier = Modifier.clickable {
                         sheetSlot = null
                         renameTarget = target
+                    }
+                )
+                ListItem(
+                    headlineContent = { Text(Strings.slotProxyLabel(lang)) },
+                    leadingContent = { Icon(AppIcons.Monitor, contentDescription = null) },
+                    modifier = Modifier.clickable {
+                        sheetSlot = null
+                        proxyTarget = target
                     }
                 )
                 ListItem(
@@ -257,6 +277,21 @@ fun AccountsScreen(
         }
     }
 
+    proxyTarget?.let { target ->
+        ProxyConfigDialog(
+            title = "${Strings.slotProxyLabel(lang)} — ${target.name}",
+            lang = lang,
+            initialProxy = target.customProxy,
+            showSlotModeSelector = true,
+            initialSlotMode = target.proxyMode,
+            onDismiss = { proxyTarget = null },
+            onSave = { mode, cfg ->
+                onUpdateSlotProxy(target, mode, cfg)
+                proxyTarget = null
+            }
+        )
+    }
+
     renameTarget?.let { target ->
         var text by remember(target.slotId) { mutableStateOf(target.name) }
         AlertDialog(
@@ -304,6 +339,7 @@ fun AccountsScreen(
 private fun SlotCard(
     slot: SlotItem,
     isLive: Boolean,
+    proxyLabel: String,
     lang: AppLanguage,
     statusColor: Color,
     onClick: () -> Unit,
@@ -370,9 +406,11 @@ private fun SlotCard(
             }
             Spacer(Modifier.height(2.dp))
             Text(
-                text = Strings.noProxy(lang),
+                text = proxyLabel,
                 style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }

@@ -19,12 +19,14 @@ import android.util.Base64
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
+import android.webkit.HttpAuthHandler
 import android.webkit.MimeTypeMap
 import android.webkit.PermissionRequest
 import android.webkit.SslErrorHandler
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -44,16 +46,20 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -72,6 +78,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import androidx.webkit.ProxyConfig as WebProxyConfig
+import androidx.webkit.ProxyController
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import id.workspace.multiai.MainActivity
@@ -79,11 +87,15 @@ import id.workspace.multiai.core.AiProvider
 import id.workspace.multiai.core.AppLanguage
 import id.workspace.multiai.core.AppThemeId
 import id.workspace.multiai.core.DownloadEntry
+import id.workspace.multiai.core.NetworkUtils
 import id.workspace.multiai.core.PoolLease
 import id.workspace.multiai.core.PoolManager
+import id.workspace.multiai.core.ProxyConfig
+import id.workspace.multiai.core.ProxyProtocol
 import id.workspace.multiai.core.Strings
 import id.workspace.multiai.core.WorkspaceStore
 import id.workspace.multiai.ui.components.AppIcons
+import id.workspace.multiai.ui.theme.LocalWorkspacePalette
 import id.workspace.multiai.ui.theme.WorkspaceTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -111,6 +123,12 @@ abstract class BaseSlotActivity : ComponentActivity() {
     private var themeId: AppThemeId = AppThemeId.DARK_LIME
     private var lang: AppLanguage = AppLanguage.ID
 
+    private var slotProxy: ProxyConfig? = null
+    private var slotProxyPassword: String = ""
+    private var ipCheckUrl: String = ""
+    private var proxyBlockedErrorState = mutableStateOf<String?>(null)
+    private var authAttempts = 0
+
     private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
     private var pendingWebPermissionRequest: PermissionRequest? = null
 
@@ -119,10 +137,7 @@ abstract class BaseSlotActivity : ComponentActivity() {
     private var blobBuffer: ByteArrayOutputStream? = null
 
     private val downloadHttpClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .build()
+        NetworkUtils.buildOkHttpClient(slotProxy, slotProxyPassword, timeoutSeconds = 30L)
     }
 
     private val fileChooserLauncher = registerForActivityResult(
@@ -173,6 +188,25 @@ abstract class BaseSlotActivity : ComponentActivity() {
             AppLanguage.valueOf(intent.getStringExtra(PoolManager.EXTRA_LANG) ?: "")
         }.getOrDefault(AppLanguage.ID)
 
+        val proxyEnabled = intent.getBooleanExtra(PoolManager.EXTRA_PROXY_ENABLED, false)
+        if (proxyEnabled) {
+            val proto = runCatching {
+                ProxyProtocol.valueOf(intent.getStringExtra(PoolManager.EXTRA_PROXY_PROTOCOL) ?: "")
+            }.getOrDefault(ProxyProtocol.HTTP)
+            val host = intent.getStringExtra(PoolManager.EXTRA_PROXY_HOST).orEmpty()
+            val port = intent.getIntExtra(PoolManager.EXTRA_PROXY_PORT, 8080)
+            val user = intent.getStringExtra(PoolManager.EXTRA_PROXY_USER).orEmpty()
+            slotProxyPassword = intent.getStringExtra(PoolManager.EXTRA_PROXY_PASS).orEmpty()
+            slotProxy = ProxyConfig(
+                enabled = true,
+                protocol = proto,
+                host = host,
+                port = port,
+                username = user
+            )
+        }
+        ipCheckUrl = intent.getStringExtra(PoolManager.EXTRA_IP_CHECK_URL).orEmpty()
+
         val resetData = intent.getBooleanExtra(PoolManager.EXTRA_RESET_DATA, false)
         if (resetData) {
             wipeSlotDirectory(slotId)
@@ -191,10 +225,11 @@ abstract class BaseSlotActivity : ComponentActivity() {
             )
         }
         configureWebView(webView)
-        webView.loadUrl(provider.homeUrl)
+        applyProxyAndLoad()
 
         setContent {
             WorkspaceTheme(themeId = themeId) {
+                val palette = LocalWorkspacePalette.current
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -206,12 +241,68 @@ abstract class BaseSlotActivity : ComponentActivity() {
                         modifier = Modifier.fillMaxSize()
                     )
 
+                    proxyBlockedErrorState.value?.let { detail ->
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(MaterialTheme.colorScheme.background)
+                                .padding(24.dp)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.surface,
+                                modifier = Modifier.border(
+                                    1.dp,
+                                    palette.statusError,
+                                    RoundedCornerShape(16.dp)
+                                )
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(20.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Text(
+                                        text = Strings.proxyFailedBlocked(lang),
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = palette.statusError
+                                    )
+                                    Spacer(Modifier.height(8.dp))
+                                    Text(
+                                        text = detail,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Spacer(Modifier.height(16.dp))
+                                    Button(
+                                        onClick = {
+                                            proxyBlockedErrorState.value = null
+                                            authAttempts = 0
+                                            applyProxyAndLoad()
+                                        },
+                                        shape = RoundedCornerShape(24.dp)
+                                    ) {
+                                        Text(Strings.retry(lang))
+                                    }
+                                    TextButton(onClick = { returnToDashboard() }) {
+                                        Text(Strings.backToDashboard(lang))
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     FloatingAssistPill(
                         slotName = slotName,
                         desktopMode = desktopModeState.value,
                         lang = lang,
-                        onReload = { webView.reload() },
+                        onReload = {
+                            proxyBlockedErrorState.value = null
+                            authAttempts = 0
+                            webView.reload()
+                        },
                         onToggleDesktop = { toggleDesktopMode() },
+                        onCheckIp = { runSlotIpCheck() },
                         onReturnDashboard = { returnToDashboard() },
                         onCloseFreeRam = {
                             WorkspaceStore.clearPoolLease(this@BaseSlotActivity, poolIndex)
@@ -220,6 +311,66 @@ abstract class BaseSlotActivity : ComponentActivity() {
                     )
                 }
             }
+        }
+    }
+
+    private fun applyProxyAndLoad() {
+        val activeProxy = slotProxy
+        if (activeProxy != null) {
+            if (!activeProxy.isValid) {
+                proxyBlockedErrorState.value = "Invalid proxy configuration"
+                return
+            }
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+                proxyBlockedErrorState.value = "System WebView does not support PROXY_OVERRIDE"
+                return
+            }
+            // Fail-closed: no .addDirect() fallback so traffic never leaks to real IP
+            val config = WebProxyConfig.Builder()
+                .addProxyRule(activeProxy.webViewProxyUrl())
+                .build()
+            ProxyController.getInstance().setProxyOverride(
+                config,
+                ContextCompat.getMainExecutor(this)
+            ) {
+                webView.loadUrl(provider.homeUrl)
+            }
+        } else {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+                ProxyController.getInstance().clearProxyOverride(
+                    ContextCompat.getMainExecutor(this)
+                ) {
+                    webView.loadUrl(provider.homeUrl)
+                }
+            } else {
+                webView.loadUrl(provider.homeUrl)
+            }
+        }
+    }
+
+    private fun runSlotIpCheck() {
+        Toast.makeText(
+            this,
+            Strings.tr(lang, "Mengecek IP...", "Checking IP..."),
+            Toast.LENGTH_SHORT
+        ).show()
+        lifecycleScope.launch {
+            val res = NetworkUtils.checkExitIp(
+                context = this@BaseSlotActivity,
+                proxy = slotProxy,
+                plainPassword = slotProxyPassword,
+                customIpCheckUrl = ipCheckUrl
+            )
+            val msg = if (res.success) {
+                "Exit IP: ${res.ip}\nVia: ${res.viaProxy}\nVPN: ${if (res.vpnActive) "ON" else "OFF"}"
+            } else {
+                "${Strings.proxyFailedBlocked(lang)}\nVia: ${res.viaProxy}\nDetail: ${res.errorMessage}"
+            }
+            AlertDialog.Builder(this@BaseSlotActivity)
+                .setTitle(Strings.checkIpLabel(lang))
+                .setMessage(msg)
+                .setPositiveButton("OK", null)
+                .show()
         }
     }
 
@@ -347,12 +498,51 @@ abstract class BaseSlotActivity : ComponentActivity() {
                 return true
             }
 
+            override fun onReceivedHttpAuthRequest(
+                view: WebView?,
+                handler: HttpAuthHandler?,
+                host: String?,
+                realm: String?
+            ) {
+                val proxy = slotProxy
+                if (proxy != null && proxy.username.isNotBlank() && authAttempts < 2) {
+                    authAttempts++
+                    handler?.proceed(proxy.username, slotProxyPassword)
+                } else {
+                    handler?.cancel()
+                    if (proxy != null) {
+                        proxyBlockedErrorState.value = "Proxy authentication failed (${host ?: proxy.host})"
+                    }
+                }
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?
+            ) {
+                super.onReceivedError(view, request, error)
+                if (request?.isForMainFrame == true && slotProxy != null) {
+                    val code = error?.errorCode ?: 0
+                    if (code == ERROR_PROXY_AUTHENTICATION ||
+                        code == ERROR_CONNECT ||
+                        code == ERROR_TIMEOUT ||
+                        code == ERROR_HOST_LOOKUP ||
+                        code == ERROR_FAILED_SSL_HANDSHAKE
+                    ) {
+                        proxyBlockedErrorState.value =
+                            "${slotProxy?.shortLabel()} (${error?.description ?: "error $code"})"
+                    }
+                }
+            }
+
             override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
                 handler?.cancel()
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                authAttempts = 0
                 val host = url?.let { Uri.parse(it).host }
                 if (AiProvider.isProviderOrigin(provider, host)) {
                     view?.evaluateJavascript(BLOB_HOOK_JS, null)
@@ -818,6 +1008,7 @@ private fun BoxScope.FloatingAssistPill(
     lang: AppLanguage,
     onReload: () -> Unit,
     onToggleDesktop: () -> Unit,
+    onCheckIp: () -> Unit,
     onReturnDashboard: () -> Unit,
     onCloseFreeRam: () -> Unit
 ) {
@@ -900,6 +1091,9 @@ private fun BoxScope.FloatingAssistPill(
                         "${Strings.desktopMode(lang)}: ${if (desktopMode) "ON" else "OFF"}"
                     ) {
                         expanded = false; onToggleDesktop()
+                    }
+                    PillMenuItem(AppIcons.Monitor, Strings.checkIpLabel(lang)) {
+                        expanded = false; onCheckIp()
                     }
                     PillMenuItem(AppIcons.Account, Strings.backToDashboard(lang)) {
                         expanded = false; onReturnDashboard()

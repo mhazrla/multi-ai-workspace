@@ -7,39 +7,67 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import id.workspace.multiai.BuildConfig
 import id.workspace.multiai.core.AppLanguage
 import id.workspace.multiai.core.AppSettings
 import id.workspace.multiai.core.AppThemeId
+import id.workspace.multiai.core.IpCheckResult
 import id.workspace.multiai.core.LayoutMode
+import id.workspace.multiai.core.ProxyConfig
 import id.workspace.multiai.core.Strings
+import id.workspace.multiai.core.UpdateManifest
 import id.workspace.multiai.core.WebViewStatus
+import id.workspace.multiai.ui.components.ProxyConfigDialog
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     settings: AppSettings,
     webViewStatus: WebViewStatus,
+    ipCheckResult: IpCheckResult?,
+    isCheckingIp: Boolean,
+    updateProgress: Float?,
+    availableUpdate: UpdateManifest?,
     onSelectTheme: (AppThemeId) -> Unit,
     onSelectLanguage: (AppLanguage) -> Unit,
     onSelectLayout: (LayoutMode) -> Unit,
+    onUpdateGlobalProxy: (ProxyConfig) -> Unit,
+    onUpdateIpCheckUrl: (String) -> Unit,
+    onRunIpCheck: () -> Unit,
+    onUpdateManifestUrl: (String) -> Unit,
+    onCheckUpdate: () -> Unit,
+    onInstallAvailableUpdate: (UpdateManifest) -> Unit,
+    onDismissAvailableUpdate: () -> Unit,
     onToggleKeepAlive: (Boolean) -> Unit,
     onOpenBatteryOptimization: () -> Unit
 ) {
     val lang = settings.language
+    var showGlobalProxyDialog by remember { mutableStateOf(false) }
+    var showIpUrlDialog by remember { mutableStateOf(false) }
+    var showManifestUrlDialog by remember { mutableStateOf(false) }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -106,9 +134,37 @@ fun SettingsScreen(
         HorizontalDivider(color = MaterialTheme.colorScheme.outline)
         SectionHeader(Strings.networkSection(lang))
         ListItem(
-            headlineContent = { Text(Strings.tr(lang, "Proxy & Cek IP", "Proxy & IP Check")) },
-            supportingContent = { Text(Strings.networkDesc(lang)) }
+            headlineContent = { Text(Strings.globalProxyLabel(lang)) },
+            supportingContent = {
+                Text(
+                    if (settings.globalProxy.isValid) settings.globalProxy.shortLabel()
+                    else Strings.proxyDirect(lang)
+                )
+            },
+            modifier = Modifier.clickable { showGlobalProxyDialog = true }
         )
+        ListItem(
+            headlineContent = { Text(Strings.ipCheckUrlLabel(lang)) },
+            supportingContent = {
+                Text(settings.ipCheckUrl.ifBlank { "Default (api.ipify.org)" })
+            },
+            modifier = Modifier.clickable { showIpUrlDialog = true }
+        )
+        ListItem(
+            headlineContent = { Text(Strings.checkIpLabel(lang)) },
+            supportingContent = {
+                when {
+                    isCheckingIp -> Text(Strings.tr(lang, "Mengecek...", "Checking..."))
+                    ipCheckResult == null -> Text(Strings.tr(lang, "Ketuk untuk cek IP keluar & VPN", "Tap to check exit IP & VPN"))
+                    ipCheckResult.success -> Text("IP: ${ipCheckResult.ip} · ${ipCheckResult.viaProxy} · VPN: ${if (ipCheckResult.vpnActive) "ON" else "OFF"}")
+                    else -> Text("${Strings.proxyFailedBlocked(lang)} (${ipCheckResult.errorMessage})")
+                }
+            },
+            modifier = Modifier.clickable(enabled = !isCheckingIp, onClick = onRunIpCheck)
+        )
+        if (isCheckingIp) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp))
+        }
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outline)
         SectionHeader(Strings.powerSection(lang))
@@ -137,9 +193,123 @@ fun SettingsScreen(
             }
         )
         ListItem(
+            headlineContent = { Text(Strings.checkUpdateLabel(lang)) },
+            supportingContent = {
+                Text(
+                    if (updateProgress != null) "${(updateProgress * 100).toInt()}%"
+                    else settings.updateManifestUrl
+                )
+            },
+            modifier = Modifier.clickable(enabled = updateProgress == null, onClick = onCheckUpdate)
+        )
+        if (updateProgress != null) {
+            LinearProgressIndicator(
+                progress = { updateProgress },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+            )
+        }
+        ListItem(
+            headlineContent = { Text(Strings.tr(lang, "URL Manifest Update", "Update Manifest URL")) },
+            supportingContent = { Text(settings.updateManifestUrl) },
+            modifier = Modifier.clickable { showManifestUrlDialog = true }
+        )
+        ListItem(
             headlineContent = { Text(Strings.webViewLabel(lang)) },
             supportingContent = {
                 Text("${webViewStatus.packageName} (${webViewStatus.versionName})")
+            }
+        )
+    }
+
+    if (showGlobalProxyDialog) {
+        ProxyConfigDialog(
+            title = Strings.globalProxyLabel(lang),
+            lang = lang,
+            initialProxy = settings.globalProxy,
+            showSlotModeSelector = false,
+            onDismiss = { showGlobalProxyDialog = false },
+            onSave = { _, cfg ->
+                onUpdateGlobalProxy(cfg)
+                showGlobalProxyDialog = false
+            }
+        )
+    }
+
+    if (showIpUrlDialog) {
+        var text by remember(settings.ipCheckUrl) { mutableStateOf(settings.ipCheckUrl) }
+        AlertDialog(
+            onDismissRequest = { showIpUrlDialog = false },
+            title = { Text(Strings.ipCheckUrlLabel(lang)) },
+            text = {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    placeholder = { Text("https://worker-kamu.workers.dev/ip") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onUpdateIpCheckUrl(text.trim())
+                    showIpUrlDialog = false
+                }) { Text(Strings.save(lang)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showIpUrlDialog = false }) { Text(Strings.cancel(lang)) }
+            }
+        )
+    }
+
+    if (showManifestUrlDialog) {
+        var text by remember(settings.updateManifestUrl) { mutableStateOf(settings.updateManifestUrl) }
+        AlertDialog(
+            onDismissRequest = { showManifestUrlDialog = false },
+            title = { Text("Update Manifest URL") },
+            text = {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (text.isNotBlank()) onUpdateManifestUrl(text.trim())
+                    showManifestUrlDialog = false
+                }) { Text(Strings.save(lang)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showManifestUrlDialog = false }) { Text(Strings.cancel(lang)) }
+            }
+        )
+    }
+
+    availableUpdate?.let { manifest ->
+        AlertDialog(
+            onDismissRequest = onDismissAvailableUpdate,
+            title = { Text(Strings.updateAvailable(lang, manifest.versionName)) },
+            text = {
+                Text(
+                    buildString {
+                        append("VersionCode: ${manifest.versionCode}\n")
+                        append("SHA-256: ${manifest.sha256.take(16)}...\n")
+                        if (manifest.notes.isNotBlank()) {
+                            append("\n${manifest.notes}")
+                        }
+                    }
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { onInstallAvailableUpdate(manifest) }) {
+                    Text(Strings.installUpdate(lang))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismissAvailableUpdate) {
+                    Text(Strings.cancel(lang))
+                }
             }
         )
     }

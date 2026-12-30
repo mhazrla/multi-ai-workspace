@@ -34,11 +34,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import id.workspace.multiai.core.AiProvider
+import id.workspace.multiai.core.AppSettings
+import id.workspace.multiai.core.AppUpdater
 import id.workspace.multiai.core.DownloadEntry
+import id.workspace.multiai.core.IpCheckResult
 import id.workspace.multiai.core.LayoutMode
+import id.workspace.multiai.core.NetworkUtils
 import id.workspace.multiai.core.PoolLease
 import id.workspace.multiai.core.PoolManager
+import id.workspace.multiai.core.SecureVault
 import id.workspace.multiai.core.Strings
+import id.workspace.multiai.core.UpdateManifest
 import id.workspace.multiai.core.WebViewCompatCheck
 import id.workspace.multiai.core.WorkspaceStore
 import id.workspace.multiai.service.KeepAliveService
@@ -70,13 +76,18 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val settings by WorkspaceStore.settingsFlow(this)
-                .collectAsState(initial = id.workspace.multiai.core.AppSettings())
+                .collectAsState(initial = AppSettings())
             val slots by WorkspaceStore.slotsFlow(this)
                 .collectAsState(initial = emptyList())
 
             var liveLeases by remember { mutableStateOf<List<PoolLease>>(emptyList()) }
             var downloads by remember { mutableStateOf<List<DownloadEntry>>(emptyList()) }
             var currentTab by remember { mutableIntStateOf(0) }
+
+            var ipCheckResult by remember { mutableStateOf<IpCheckResult?>(null) }
+            var isCheckingIp by remember { mutableStateOf(false) }
+            var updateProgress by remember { mutableStateOf<Float?>(null) }
+            var availableUpdate by remember { mutableStateOf<UpdateManifest?>(null) }
 
             val snackbarHostState = remember { SnackbarHostState() }
             val scope = rememberCoroutineScope()
@@ -252,6 +263,19 @@ class MainActivity : ComponentActivity() {
                                             }
                                         }
                                     },
+                                    onUpdateSlotProxy = { slot, mode, cfg ->
+                                        scope.launch {
+                                            WorkspaceStore.updateSlot(this@MainActivity, slot.slotId) {
+                                                it.copy(proxyMode = mode, customProxy = cfg)
+                                            }
+                                            liveLeases.firstOrNull { it.slotId == slot.slotId }?.let {
+                                                PoolManager.closePoolProcess(this@MainActivity, it.poolIndex)
+                                            }
+                                            snackbarHostState.showSnackbar(
+                                                Strings.tr(lang, "Proxy slot disimpan.", "Slot proxy saved.")
+                                            )
+                                        }
+                                    },
                                     onFreeRamSlot = { poolIdx ->
                                         PoolManager.closePoolProcess(this@MainActivity, poolIdx)
                                     },
@@ -292,6 +316,10 @@ class MainActivity : ComponentActivity() {
                                 3 -> SettingsScreen(
                                     settings = settings,
                                     webViewStatus = webViewStatus,
+                                    ipCheckResult = ipCheckResult,
+                                    isCheckingIp = isCheckingIp,
+                                    updateProgress = updateProgress,
+                                    availableUpdate = availableUpdate,
                                     onSelectTheme = { t ->
                                         scope.launch {
                                             WorkspaceStore.updateSettings(this@MainActivity) {
@@ -313,6 +341,79 @@ class MainActivity : ComponentActivity() {
                                             }
                                         }
                                     },
+                                    onUpdateGlobalProxy = { cfg ->
+                                        scope.launch {
+                                            WorkspaceStore.updateSettings(this@MainActivity) {
+                                                it.copy(globalProxy = cfg)
+                                            }
+                                            PoolManager.closeAllPoolProcesses(this@MainActivity)
+                                            snackbarHostState.showSnackbar(
+                                                Strings.tr(lang, "Proxy global disimpan.", "Global proxy saved.")
+                                            )
+                                        }
+                                    },
+                                    onUpdateIpCheckUrl = { url ->
+                                        scope.launch {
+                                            WorkspaceStore.updateSettings(this@MainActivity) {
+                                                it.copy(ipCheckUrl = url)
+                                            }
+                                        }
+                                    },
+                                    onRunIpCheck = {
+                                        scope.launch {
+                                            isCheckingIp = true
+                                            val active = settings.globalProxy.takeIf { it.isValid }
+                                            val pass = active?.encryptedPassword?.takeIf { it.isNotBlank() }
+                                                ?.let { SecureVault.decrypt(it) }.orEmpty()
+                                            ipCheckResult = NetworkUtils.checkExitIp(
+                                                this@MainActivity,
+                                                active,
+                                                pass,
+                                                settings.ipCheckUrl
+                                            )
+                                            isCheckingIp = false
+                                        }
+                                    },
+                                    onUpdateManifestUrl = { url ->
+                                        scope.launch {
+                                            WorkspaceStore.updateSettings(this@MainActivity) {
+                                                it.copy(updateManifestUrl = url)
+                                            }
+                                        }
+                                    },
+                                    onCheckUpdate = {
+                                        scope.launch {
+                                            val res = AppUpdater.fetchManifest(settings.updateManifestUrl)
+                                            res.onSuccess { manifest ->
+                                                if (manifest.versionCode > BuildConfig.VERSION_CODE) {
+                                                    availableUpdate = manifest
+                                                } else {
+                                                    snackbarHostState.showSnackbar(Strings.upToDate(lang))
+                                                }
+                                            }.onFailure { err ->
+                                                snackbarHostState.showSnackbar("Update error: ${err.message}")
+                                            }
+                                        }
+                                    },
+                                    onInstallAvailableUpdate = { manifest ->
+                                        availableUpdate = null
+                                        scope.launch {
+                                            updateProgress = 0f
+                                            val dl = AppUpdater.downloadAndVerifyApk(this@MainActivity, manifest) { p ->
+                                                updateProgress = p
+                                            }
+                                            updateProgress = null
+                                            dl.onSuccess { file ->
+                                                val started = AppUpdater.installApk(this@MainActivity, file)
+                                                if (!started) {
+                                                    snackbarHostState.showSnackbar(Strings.grantInstallPerm(lang))
+                                                }
+                                            }.onFailure { err ->
+                                                snackbarHostState.showSnackbar("SHA-256 / Download error: ${err.message}")
+                                            }
+                                        }
+                                    },
+                                    onDismissAvailableUpdate = { availableUpdate = null },
                                     onToggleKeepAlive = { enabled ->
                                         scope.launch {
                                             WorkspaceStore.updateSettings(this@MainActivity) {

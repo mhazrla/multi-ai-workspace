@@ -21,6 +21,14 @@ object PoolManager {
     const val EXTRA_THEME_ID = "theme_id"
     const val EXTRA_LANG = "lang"
 
+    const val EXTRA_PROXY_ENABLED = "proxy_enabled"
+    const val EXTRA_PROXY_PROTOCOL = "proxy_protocol"
+    const val EXTRA_PROXY_HOST = "proxy_host"
+    const val EXTRA_PROXY_PORT = "proxy_port"
+    const val EXTRA_PROXY_USER = "proxy_user"
+    const val EXTRA_PROXY_PASS = "proxy_pass"
+    const val EXTRA_IP_CHECK_URL = "ip_check_url"
+
     private val poolActivities = listOf(
         SlotPool1Activity::class.java,
         SlotPool2Activity::class.java,
@@ -34,11 +42,15 @@ object PoolManager {
         context: Context,
         slot: SlotItem,
         settings: AppSettings,
-        resetData: Boolean = false
+        resetData: Boolean = false,
+        forceRestart: Boolean = false
     ): Int {
         val leases = WorkspaceStore.readAllPoolLeases(context)
         val existing = leases.firstOrNull { it.slotId == slot.slotId }
         val poolIndex = if (existing != null) {
+            if (forceRestart) {
+                closePoolProcess(context, existing.poolIndex)
+            }
             existing.poolIndex
         } else {
             val usedPools = leases.map { it.poolIndex }.toSet()
@@ -53,6 +65,13 @@ object PoolManager {
             }
         }
 
+        val effectiveProxy = NetworkUtils.resolveEffectiveProxy(slot, settings)
+        val plainPassword = if (effectiveProxy != null && effectiveProxy.encryptedPassword.isNotBlank()) {
+            SecureVault.decrypt(effectiveProxy.encryptedPassword)
+        } else {
+            ""
+        }
+
         val now = System.currentTimeMillis()
         WorkspaceStore.writePoolLease(
             context,
@@ -61,14 +80,14 @@ object PoolManager {
                 slotId = slot.slotId,
                 providerId = slot.providerId,
                 slotName = slot.name,
-                startedAt = existing?.startedAt ?: now,
+                startedAt = if (forceRestart) now else (existing?.startedAt ?: now),
                 lastActiveAt = now
             )
         )
 
         val intent = Intent(context, poolActivities[poolIndex - 1]).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-            if (resetData) {
+            if (resetData || forceRestart) {
                 addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK)
             }
             putExtra(EXTRA_POOL_INDEX, poolIndex)
@@ -79,6 +98,14 @@ object PoolManager {
             putExtra(EXTRA_RESET_DATA, resetData)
             putExtra(EXTRA_THEME_ID, settings.themeId.name)
             putExtra(EXTRA_LANG, settings.language.name)
+
+            putExtra(EXTRA_PROXY_ENABLED, effectiveProxy != null)
+            putExtra(EXTRA_PROXY_PROTOCOL, effectiveProxy?.protocol?.name ?: ProxyProtocol.HTTP.name)
+            putExtra(EXTRA_PROXY_HOST, effectiveProxy?.host ?: "")
+            putExtra(EXTRA_PROXY_PORT, effectiveProxy?.port ?: 8080)
+            putExtra(EXTRA_PROXY_USER, effectiveProxy?.username ?: "")
+            putExtra(EXTRA_PROXY_PASS, plainPassword)
+            putExtra(EXTRA_IP_CHECK_URL, settings.ipCheckUrl)
         }
         context.startActivity(intent)
         return poolIndex

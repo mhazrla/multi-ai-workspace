@@ -23,6 +23,38 @@ enum class LayoutMode {
 }
 
 @Serializable
+enum class ProxyProtocol {
+    HTTP, SOCKS5
+}
+
+@Serializable
+enum class SlotProxyMode {
+    INHERIT_GLOBAL,
+    DIRECT,
+    CUSTOM
+}
+
+@Serializable
+data class ProxyConfig(
+    val enabled: Boolean = false,
+    val protocol: ProxyProtocol = ProxyProtocol.HTTP,
+    val host: String = "",
+    val port: Int = 8080,
+    val username: String = "",
+    val encryptedPassword: String = ""
+) {
+    val isValid: Boolean
+        get() = enabled && host.isNotBlank() && port in 1..65535
+
+    fun shortLabel(): String = "${protocol.name} $host:$port"
+
+    fun webViewProxyUrl(): String = when (protocol) {
+        ProxyProtocol.HTTP -> "http://$host:$port"
+        ProxyProtocol.SOCKS5 -> "socks5://$host:$port"
+    }
+}
+
+@Serializable
 data class SlotItem(
     val slotId: String,          // e.g. "muse_1"
     val providerId: String,      // e.g. "muse"
@@ -31,7 +63,9 @@ data class SlotItem(
     val avatarColorIndex: Int = 0,
     val desktopMode: Boolean = false,
     val lastOpenedAt: Long = 0L,
-    val hasSessionHint: Boolean = false
+    val hasSessionHint: Boolean = false,
+    val proxyMode: SlotProxyMode = SlotProxyMode.INHERIT_GLOBAL,
+    val customProxy: ProxyConfig = ProxyConfig()
 )
 
 @Serializable
@@ -63,5 +97,8 @@ data class AppSettings(
     val themeId: AppThemeId = AppThemeId.DARK_LIME,
     val layoutMode: LayoutMode = LayoutMode.GRID,
     val keepAliveEnabled: Boolean = false,
-    val selectedProviderId: String = AiProvider.MUSE.id
+    val selectedProviderId: String = AiProvider.MUSE.id,
+    val globalProxy: ProxyConfig = ProxyConfig(),
+    val ipCheckUrl: String = "",
+    val updateManifestUrl: String = "https://github.com/mhazrla/multi-ai-workspace/releases/latest/download/update.json"
 )

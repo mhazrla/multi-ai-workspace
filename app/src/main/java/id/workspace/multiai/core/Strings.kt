@@ -59,11 +59,37 @@ object Strings {
     fun languageLabel(lang: AppLanguage) = tr(lang, "Bahasa", "Language")
     fun layoutLabel(lang: AppLanguage) = tr(lang, "Tampilan Daftar Akun", "Accounts Layout")
 
-    fun networkSection(lang: AppLanguage) = tr(lang, "Jaringan (Fase 2)", "Network (Phase 2)")
-    fun networkDesc(lang: AppLanguage) = tr(
+    fun networkSection(lang: AppLanguage) = tr(lang, "Jaringan & Proxy", "Network & Proxy")
+    fun globalProxyLabel(lang: AppLanguage) = tr(lang, "Proxy Global (Semua Slot)", "Global Proxy (All Slots)")
+    fun slotProxyLabel(lang: AppLanguage) = tr(lang, "Atur Proxy Slot", "Configure Slot Proxy")
+    fun checkIpLabel(lang: AppLanguage) = tr(lang, "Cek IP & Status VPN", "Check IP & VPN Status")
+    fun ipCheckUrlLabel(lang: AppLanguage) = tr(lang, "URL Cek IP (Worker opsional)", "IP Check URL (optional Worker)")
+    fun proxyInheritGlobal(lang: AppLanguage) = tr(lang, "Ikuti Global", "Follow Global")
+    fun proxyDirect(lang: AppLanguage) = tr(lang, "Tanpa Proxy", "Direct (No Proxy)")
+    fun proxyCustom(lang: AppLanguage) = tr(lang, "Proxy Khusus", "Custom Proxy")
+    fun proxyFailedBlocked(lang: AppLanguage) = tr(
         lang,
-        "Proxy per-slot & global (HTTP/SOCKS5) serta Cek IP akan hadir di Fase 2.",
-        "Per-slot & global proxy (HTTP/SOCKS5) and IP Check will arrive in Phase 2."
+        "Proxy gagal — koneksi diblokir (tidak beralih ke IP asli).",
+        "Proxy failed — connection blocked (no fallback to real IP)."
+    )
+    fun retry(lang: AppLanguage) = tr(lang, "Coba lagi", "Retry")
+    fun socksAuthNote(lang: AppLanguage) = tr(
+        lang,
+        "Catatan: Android WebView hanya mendukung auth pada HTTP proxy. SOCKS5 tanpa username/password.",
+        "Note: Android WebView only supports auth on HTTP proxy. Use SOCKS5 without credentials."
+    )
+    fun checkUpdateLabel(lang: AppLanguage) = tr(lang, "Cek Update Sekarang", "Check for Updates")
+    fun upToDate(lang: AppLanguage) = tr(lang, "Aplikasi sudah versi terbaru.", "App is up to date.")
+    fun updateAvailable(lang: AppLanguage, version: String) = tr(
+        lang,
+        "Versi baru tersedia: $version",
+        "New version available: $version"
+    )
+    fun installUpdate(lang: AppLanguage) = tr(lang, "Unduh & Pasang", "Download & Install")
+    fun grantInstallPerm(lang: AppLanguage) = tr(
+        lang,
+        "Izinkan pemasangan dari sumber ini di Pengaturan, lalu tekan Pasang lagi.",
+        "Allow installs from this source in Settings, then tap Install again."
     )
 
     fun powerSection(lang: AppLanguage) = tr(lang, "Keamanan & Daya", "Security & Power")
