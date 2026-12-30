@@ -153,6 +153,6 @@ data class AppSettings(
     val selectedProviderId: String = AiProvider.MUSE.id,
     val globalProxy: ProxyConfig = ProxyConfig(),
     val ipCheckUrl: String = "",
-    val updateManifestUrl: String = "https://github.com/mhazrla/multi-ai-workspace/releases/latest/download/update.json",
+    val updateManifestUrl: String = "https://github.com/mhazrla/slotra/releases/latest/download/update.json",
     val talkConfig: TalkServerConfig = TalkServerConfig()
 )

@@ -11,7 +11,7 @@ A 100% free, open-source, clean-room Android application for managing multiple i
 - **Slotra Talk (Cloudflare D1):** WhatsApp-style room inbox (`Ruang Utama`, `Divisi Konten`, `Divisi Teknis`), directional chat bubbles, `@mention` member tagging, interactive polls, admin-only approval cards, Content Stock tracker, Team status view, local SQLite cache, and `WorkManager` background sync.
 
 ## Building the APK (GitHub Actions)
-- Pushing to the `slotra` branch triggers `.github/workflows/android-build.yml` to build both Debug and Release APKs.
+- Pushing to the `main` branch triggers `.github/workflows/android-build.yml` to build both Debug and Release APKs.
 - For consistent updates without package signature conflicts, configure these optional GitHub Repository Secrets for permanent Release signing:
   - `KEYSTORE_BASE64`
   - `KEYSTORE_PASSWORD`
