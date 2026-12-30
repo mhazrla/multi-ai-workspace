@@ -2,6 +2,7 @@ package id.workspace.multiai.core
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -204,4 +205,46 @@ object TalkClient {
             Unit
         }
     }
+
+    @Serializable
+    private data class TalkRoomsResponse(
+        val ok: Boolean = false,
+        val rooms: List<TalkRoom> = emptyList()
+    )
+
+    suspend fun fetchRooms(workerUrl: String, token: String): Result<List<TalkRoom>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val raw = executeJson("GET", "${cleanBase(workerUrl)}/rooms", token)
+                json.decodeFromString<TalkRoomsResponse>(raw).rooms
+            }
+        }
+
+    suspend fun upsertRoom(
+        workerUrl: String,
+        token: String,
+        id: String?,
+        title: String,
+        color: String,
+        assignedMembers: List<String>
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val obj = buildJsonObject {
+                if (!id.isNullOrBlank()) put("id", id)
+                put("title", title)
+                put("color", color)
+                put("assigned_members", JsonArray(assignedMembers.map { JsonPrimitive(it) }))
+            }
+            executeJson("POST", "${cleanBase(workerUrl)}/rooms", token, json.encodeToString(obj))
+            Unit
+        }
+    }
+
+    suspend fun deleteRoom(workerUrl: String, token: String, id: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                executeJson("DELETE", "${cleanBase(workerUrl)}/rooms/$id", token)
+                Unit
+            }
+        }
 }

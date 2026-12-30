@@ -106,10 +106,6 @@ async function sendFcmPushForMessage(env, sender, room, text) {
         body: JSON.stringify({
           message: {
             token: deviceToken,
-            notification: {
-              title: `Slotra Talk · ${sender}`,
-              body: preview,
-            },
             data: {
               sender: String(sender),
               room: String(room || 'utama'),
@@ -117,9 +113,6 @@ async function sendFcmPushForMessage(env, sender, room, text) {
             },
             android: {
               priority: 'HIGH',
-              notification: {
-                channel_id: 'talk_messages_v2',
-              },
             },
           },
         }),
@@ -431,12 +424,13 @@ export default {
       const sinceRev = Math.max(0, Number(url.searchParams.get('since_rev') || 0));
       const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') || 100)));
 
-      const [msgs, members, stok, reactions, votes, revRow] = await Promise.all([
+      const [msgs, members, stok, reactions, votes, rooms, revRow] = await Promise.all([
         env.DB.prepare('SELECT * FROM messages WHERE rev > ? ORDER BY rev ASC LIMIT ?').bind(sinceRev, limit).all(),
         env.DB.prepare('SELECT * FROM members WHERE rev > ? ORDER BY rev ASC LIMIT ?').bind(sinceRev, limit).all(),
         env.DB.prepare('SELECT * FROM stok WHERE rev > ? ORDER BY rev ASC LIMIT ?').bind(sinceRev, limit).all(),
         env.DB.prepare('SELECT * FROM reactions WHERE rev > ? ORDER BY rev ASC LIMIT ?').bind(sinceRev, limit).all(),
         env.DB.prepare('SELECT * FROM votes WHERE rev > ? ORDER BY rev ASC LIMIT ?').bind(sinceRev, limit).all(),
+        env.DB.prepare('SELECT * FROM rooms WHERE rev > ? ORDER BY created_at ASC').bind(sinceRev).all(),
         env.DB.prepare("SELECT value FROM meta WHERE key = 'rev_seq'").first(),
       ]);
 
@@ -448,6 +442,7 @@ export default {
         stok: stok.results || [],
         reactions: reactions.results || [],
         votes: votes.results || [],
+        rooms: rooms.results || [],
       });
     }
 
@@ -765,15 +760,70 @@ export default {
       return json({ ok: true, deleted: id, rev });
     }
 
+    // --- GET /rooms, POST /rooms, DELETE /rooms/:id ---
+    if (path === '/rooms' && request.method === 'GET') {
+      const res = await env.DB.prepare('SELECT * FROM rooms WHERE deleted = 0 ORDER BY created_at ASC').all();
+      return json({ ok: true, rooms: res.results || [] });
+    }
+    if (path === '/rooms' && request.method === 'POST') {
+      if (actor.role !== 'admin') return json({ ok: false, error: 'Admin role required' }, 403);
+      const { tooLarge, body } = await readBoundedJson(request);
+      if (tooLarge) return json({ ok: false, error: 'Payload too large' }, 413);
+      const title = String(body.title || '').trim().slice(0, 64);
+      if (!title) return json({ ok: false, error: 'Room title required' }, 400);
+      const rawId = String(body.id || title)
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 32);
+      if (!rawId) return json({ ok: false, error: 'Invalid room id' }, 400);
+      const color = /^#[0-9a-fA-F]{6}$/.test(String(body.color || '')) ? String(body.color) : '#059669';
+      const assignedArr = Array.isArray(body.assigned_members)
+        ? body.assigned_members.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 30)
+        : [];
+      const now = nowIso();
+      const rev = await nextRev(env);
+
+      await env.DB.prepare(
+        `INSERT INTO rooms (id, title, color, assigned_members, deleted, rev, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 0, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           title = excluded.title,
+           color = excluded.color,
+           assigned_members = excluded.assigned_members,
+           deleted = 0,
+           rev = excluded.rev,
+           updated_at = excluded.updated_at`
+      )
+        .bind(rawId, title, color, JSON.stringify(assignedArr), rev, now, now)
+        .run();
+
+      broadcastEvent(env, ctx, 'utama', { type: 'change', kind: 'room', rev });
+      return json({ ok: true, id: rawId, title, color, assigned_members: assignedArr, rev });
+    }
+    const roomDelMatch = path.match(/^\/rooms\/([^/]+)$/);
+    if (request.method === 'DELETE' && roomDelMatch) {
+      if (actor.role !== 'admin') return json({ ok: false, error: 'Admin role required' }, 403);
+      const id = decodeURIComponent(roomDelMatch[1]);
+      if (id === 'utama') return json({ ok: false, error: 'Cannot delete default room utama' }, 400);
+      const rev = await nextRev(env);
+      await env.DB.prepare('UPDATE rooms SET deleted = 1, rev = ?, updated_at = ? WHERE id = ?')
+        .bind(rev, nowIso(), id)
+        .run();
+      broadcastEvent(env, ctx, 'utama', { type: 'change', kind: 'room', rev });
+      return json({ ok: true, deleted: id, rev });
+    }
+
     // --- Admin-only /export & /import ---
     if (request.method === 'GET' && path === '/export') {
       if (actor.role !== 'admin') return json({ ok: false, error: 'Admin role required' }, 403);
-      const [messages, members, stok, monitor, votes] = await Promise.all([
+      const [messages, members, stok, monitor, votes, rooms] = await Promise.all([
         env.DB.prepare('SELECT * FROM messages ORDER BY id ASC').all(),
         env.DB.prepare('SELECT * FROM members ORDER BY name ASC').all(),
         env.DB.prepare('SELECT * FROM stok ORDER BY updated_at DESC').all(),
         env.DB.prepare('SELECT * FROM monitor').all(),
         env.DB.prepare('SELECT * FROM votes').all(),
+        env.DB.prepare('SELECT * FROM rooms ORDER BY created_at ASC').all(),
       ]);
       return json({
         ok: true,
@@ -782,6 +832,7 @@ export default {
         stok: stok.results || [],
         monitor: monitor.results || [],
         votes: votes.results || [],
+        rooms: rooms.results || [],
       });
     }
 

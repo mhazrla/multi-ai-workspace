@@ -72,6 +72,7 @@ import id.workspace.multiai.core.TalkClient
 import id.workspace.multiai.core.TalkLocalDb
 import id.workspace.multiai.core.TalkMember
 import id.workspace.multiai.core.TalkMessage
+import id.workspace.multiai.core.TalkRoom
 import id.workspace.multiai.core.TalkStokItem
 import id.workspace.multiai.core.TalkVote
 import id.workspace.multiai.service.TalkSyncBus
@@ -127,17 +128,23 @@ private val MemberAvatarPalette = listOf(
     Color(0xFF7C3AED)
 )
 
-private data class TalkRoomMeta(
-    val id: String,
-    val title: String,
-    val color: Color
+private val RoomColorPresets = listOf(
+    "#059669",
+    "#4F46E5",
+    "#0891B2",
+    "#D97706",
+    "#DB2777",
+    "#7C3AED"
 )
 
-private val DefaultRooms = listOf(
-    TalkRoomMeta("utama", "Ruang Utama", Color(0xFF059669)),
-    TalkRoomMeta("konten", "Divisi Konten", Color(0xFF4F46E5)),
-    TalkRoomMeta("teknis", "Divisi Teknis", Color(0xFF0891B2))
-)
+private fun parseRoomColor(hex: String): Color =
+    runCatching { Color(android.graphics.Color.parseColor(hex)) }
+        .getOrDefault(Color(0xFF059669))
+
+private fun parseAssignedMembers(raw: String): List<String> =
+    runCatching {
+        Json.parseToJsonElement(raw).jsonArray.mapNotNull { it.jsonPrimitive.content.trim().ifBlank { null } }
+    }.getOrDefault(emptyList())
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -197,6 +204,7 @@ fun TalkScreen(
     val db = remember { TalkLocalDb(context) }
     var selectedRoom by remember { mutableStateOf("utama") }
     var viewMode by remember { mutableIntStateOf(0) } // 0: Inbox, 1: Stok, 2: Tim, 3: Active Chat Room
+    var rooms by remember { mutableStateOf<List<TalkRoom>>(emptyList()) }
     var messages by remember { mutableStateOf<List<TalkMessage>>(emptyList()) }
     var lastMessageByRoom by remember { mutableStateOf<Map<String, TalkMessage>>(emptyMap()) }
     var members by remember { mutableStateOf<List<TalkMember>>(emptyList()) }
@@ -212,6 +220,8 @@ fun TalkScreen(
     var showCreatePoll by remember { mutableStateOf(false) }
     var showCreateApproval by remember { mutableStateOf(false) }
     var showAddStok by remember { mutableStateOf(false) }
+    var showRoomDialog by remember { mutableStateOf(false) }
+    var editingRoom by remember { mutableStateOf<TalkRoom?>(null) }
     var stokFilter by remember { mutableStateOf("Semua") }
 
     val listState = rememberLazyListState()
@@ -232,48 +242,76 @@ fun TalkScreen(
     }
 
     suspend fun reloadFromDb() {
-        val (msgs, roomLast, mems, stoks, votes) = withContext(Dispatchers.IO) {
+        val loaded = withContext(Dispatchers.IO) {
             listOf(
                 db.getMessages(selectedRoom),
                 db.getLastMessagePerRoom(),
                 db.getMembers(),
                 db.getStok(),
-                db.getVotesMap()
+                db.getVotesMap(),
+                db.getRooms()
             )
         }
         @Suppress("UNCHECKED_CAST")
-        messages = msgs as List<TalkMessage>
+        messages = loaded[0] as List<TalkMessage>
         @Suppress("UNCHECKED_CAST")
-        lastMessageByRoom = roomLast as Map<String, TalkMessage>
+        lastMessageByRoom = loaded[1] as Map<String, TalkMessage>
         @Suppress("UNCHECKED_CAST")
-        members = mems as List<TalkMember>
+        members = loaded[2] as List<TalkMember>
         @Suppress("UNCHECKED_CAST")
-        stokList = stoks as List<TalkStokItem>
+        stokList = loaded[3] as List<TalkStokItem>
         @Suppress("UNCHECKED_CAST")
-        votesMap = votes as Map<Long, List<TalkVote>>
+        votesMap = loaded[4] as Map<Long, List<TalkVote>>
+        @Suppress("UNCHECKED_CAST")
+        rooms = loaded[5] as List<TalkRoom>
     }
 
-    suspend fun syncOnce() {
+    suspend fun syncOnce(skipFingerprint: Boolean = false) {
         if (quotaBlocked) return
-        val lastRev = db.getLastRev()
-        val fp = TalkClient.fingerprint(cfg.workerUrl, token)
-        fp.onSuccess { f ->
-            isConnected = true
-            syncStatus = "Tersambung · rev ${f.rev}"
-            if (f.rev > lastRev) {
-                val ch = TalkClient.fetchChanges(cfg.workerUrl, token, lastRev)
-                ch.onSuccess { delta ->
-                    db.applyChanges(delta)
+        val lastRev = withContext(Dispatchers.IO) { db.getLastRev() }
+        val hasRooms = withContext(Dispatchers.IO) { db.hasSyncedRooms() }
+
+        if (skipFingerprint) {
+            TalkClient.fetchChanges(cfg.workerUrl, token, lastRev).onSuccess { delta ->
+                isConnected = true
+                syncStatus = "Tersambung · rev ${delta.rev}"
+                if (delta.messages.isNotEmpty() || delta.members.isNotEmpty() || delta.stok.isNotEmpty() || delta.votes.isNotEmpty() || delta.rooms.isNotEmpty()) {
+                    withContext(Dispatchers.IO) { db.applyChanges(delta) }
                     reloadFromDb()
-                }.onFailure { err ->
-                    if (err is QuotaExceededException) quotaBlocked = true
-                    syncStatus = err.message ?: "sync error"
+                }
+            }.onFailure { err ->
+                if (err is QuotaExceededException) quotaBlocked = true
+                syncStatus = err.message ?: "sync error"
+            }
+        } else {
+            val fp = TalkClient.fingerprint(cfg.workerUrl, token)
+            fp.onSuccess { f ->
+                isConnected = true
+                syncStatus = "Tersambung · rev ${f.rev}"
+                if (f.rev > lastRev) {
+                    val ch = TalkClient.fetchChanges(cfg.workerUrl, token, lastRev)
+                    ch.onSuccess { delta ->
+                        withContext(Dispatchers.IO) { db.applyChanges(delta) }
+                        reloadFromDb()
+                    }.onFailure { err ->
+                        if (err is QuotaExceededException) quotaBlocked = true
+                        syncStatus = err.message ?: "sync error"
+                    }
+                }
+            }.onFailure { err ->
+                isConnected = false
+                if (err is QuotaExceededException) quotaBlocked = true
+                syncStatus = err.message ?: "Offline"
+            }
+        }
+
+        if (!hasRooms) {
+            TalkClient.fetchRooms(cfg.workerUrl, token).onSuccess { serverRooms ->
+                if (serverRooms.isNotEmpty()) {
+                    withContext(Dispatchers.IO) { db.replaceRooms(serverRooms) }
+                    reloadFromDb()
                 }
             }
-        }.onFailure { err ->
-            isConnected = false
-            if (err is QuotaExceededException) quotaBlocked = true
-            syncStatus = err.message ?: "Offline"
         }
     }
 
@@ -290,7 +328,8 @@ fun TalkScreen(
 
     LaunchedEffect(Unit) {
         TalkSyncBus.incomingEvents.collect {
-            syncOnce()
+            reloadFromDb()
+            syncOnce(skipFingerprint = true)
         }
     }
 
@@ -301,7 +340,8 @@ fun TalkScreen(
     }
 
     if (viewMode == 3) {
-        val roomMeta = DefaultRooms.firstOrNull { it.id == selectedRoom } ?: DefaultRooms.first()
+        val roomMeta = rooms.firstOrNull { it.id == selectedRoom }
+            ?: TalkRoom(id = selectedRoom, title = "#$selectedRoom")
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -327,7 +367,7 @@ fun TalkScreen(
                             modifier = Modifier
                                 .size(38.dp)
                                 .clip(CircleShape)
-                                .background(roomMeta.color)
+                                .background(parseRoomColor(roomMeta.color))
                         ) {
                             Text("#", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                         }
@@ -581,12 +621,22 @@ fun TalkScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Slotra Talk", style = MaterialTheme.typography.titleLarge)
-                    Text(
-                        text = if (isConnected) "Tersambung" else "Offline",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (isConnected) palette.statusOk else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Column {
+                        Text("Slotra Talk", style = MaterialTheme.typography.titleLarge)
+                        Text(
+                            text = if (isConnected) "Tersambung" else "Offline",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (isConnected) palette.statusOk else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            editingRoom = null
+                            showRoomDialog = true
+                        }
+                    ) {
+                        Text(Strings.tr(lang, "+ Ruang", "+ Room"), fontWeight = FontWeight.SemiBold)
+                    }
                 }
                 Spacer(Modifier.height(12.dp))
                 // 3-column full-width segmented grid (zero horizontal overflow)
@@ -595,7 +645,7 @@ fun TalkScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     val tabs = listOf(
-                        "Obrolan (${DefaultRooms.size})" to 0,
+                        "Obrolan (${rooms.size})" to 0,
                         "Stok (${stokList.size})" to 1,
                         "Tim (${members.size})" to 2
                     )
@@ -628,8 +678,9 @@ fun TalkScreen(
             when (viewMode) {
                 0 -> {
                     LazyColumn(modifier = Modifier.fillMaxSize()) {
-                        items(DefaultRooms, key = { it.id }) { room ->
+                        items(rooms, key = { it.id }) { room ->
                             val last = lastMessageByRoom[room.id]
+                            val assigned = remember(room.assignedMembers) { parseAssignedMembers(room.assignedMembers) }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier
@@ -638,14 +689,14 @@ fun TalkScreen(
                                         selectedRoom = room.id
                                         viewMode = 3
                                     }
-                                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                                    .padding(start = 16.dp, end = 6.dp, top = 12.dp, bottom = 12.dp)
                             ) {
                                 Box(
                                     contentAlignment = Alignment.Center,
                                     modifier = Modifier
                                         .size(48.dp)
                                         .clip(CircleShape)
-                                        .background(room.color)
+                                        .background(parseRoomColor(room.color))
                                 ) {
                                     Text("#", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
                                 }
@@ -655,7 +706,7 @@ fun TalkScreen(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
-                                        Text(room.title, style = MaterialTheme.typography.titleMedium)
+                                        Text(room.title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                                         Text(
                                             text = formatIsoToLocalTime(last?.createdAt),
                                             style = MaterialTheme.typography.labelMedium,
@@ -669,6 +720,28 @@ fun TalkScreen(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (assigned.isNotEmpty()) {
+                                        Spacer(Modifier.height(2.dp))
+                                        Text(
+                                            text = "Muse: ${assigned.joinToString(", ")}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = {
+                                        editingRoom = room
+                                        showRoomDialog = true
+                                    }
+                                ) {
+                                    Icon(
+                                        AppIcons.MoreVert,
+                                        contentDescription = Strings.tr(lang, "Atur ruang", "Manage room"),
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                             }
@@ -928,6 +1001,145 @@ fun TalkScreen(
                 }) { Text(Strings.save(lang)) }
             },
             dismissButton = { TextButton(onClick = { showAddStok = false }) { Text(Strings.cancel(lang)) } }
+        )
+    }
+
+    if (showRoomDialog) {
+        val current = editingRoom
+        var roomTitle by remember(current) { mutableStateOf(current?.title ?: "") }
+        var roomColor by remember(current) { mutableStateOf(current?.color ?: RoomColorPresets.first()) }
+        var selectedMuses by remember(current) {
+            mutableStateOf(
+                current?.let { parseAssignedMembers(it.assignedMembers).toSet() } ?: emptySet()
+            )
+        }
+        val availableMuses = remember(members, slots, profiles, cfg.displayName) {
+            val set = linkedSetOf<String>()
+            members.forEach { m ->
+                if (m.name.isNotBlank() && !m.name.equals(cfg.displayName, ignoreCase = true) && !m.name.equals("Admin", ignoreCase = true) && !m.name.equals("Owner", ignoreCase = true)) {
+                    set.add(m.name)
+                }
+            }
+            slots.forEach { s ->
+                val n = if (s.customRenamed) s.name else (profiles[s.slotId]?.detectedName?.ifBlank { s.name } ?: s.name)
+                if (n.isNotBlank()) set.add(n.replace(" ", "-"))
+            }
+            set.toList()
+        }
+
+        AlertDialog(
+            onDismissRequest = { showRoomDialog = false },
+            title = {
+                Text(
+                    if (current == null) Strings.tr(lang, "Buat Ruang Baru", "Create Room")
+                    else Strings.tr(lang, "Atur Ruang #${current.id}", "Manage #${current.id}")
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedTextField(
+                        value = roomTitle,
+                        onValueChange = { roomTitle = it },
+                        label = { Text(Strings.tr(lang, "Nama Ruang", "Room Name")) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            Strings.tr(lang, "Warna Ruang", "Room Color"),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            RoomColorPresets.forEach { hex ->
+                                val picked = roomColor.equals(hex, ignoreCase = true)
+                                Box(
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .clip(CircleShape)
+                                        .background(parseRoomColor(hex))
+                                        .then(
+                                            if (picked) Modifier.border(2.5.dp, MaterialTheme.colorScheme.onSurface, CircleShape)
+                                            else Modifier
+                                        )
+                                        .clickable { roomColor = hex }
+                                )
+                            }
+                        }
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            Strings.tr(lang, "Assign Muse (kosongkan = semua Muse)", "Assign Muses (empty = all)"),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (availableMuses.isEmpty()) {
+                            Text(
+                                Strings.tr(lang, "Belum ada agen Muse terdaftar di tab Tim.", "No Muse agents registered yet."),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                availableMuses.forEach { museName ->
+                                    val checked = selectedMuses.contains(museName)
+                                    FilterChip(
+                                        selected = checked,
+                                        onClick = {
+                                            selectedMuses = if (checked) selectedMuses - museName else selectedMuses + museName
+                                        },
+                                        label = { Text(museName) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (current != null && current.id != "utama") {
+                        TextButton(
+                            onClick = {
+                                scope.launch {
+                                    TalkClient.deleteRoom(cfg.workerUrl, token, current.id)
+                                    if (selectedRoom == current.id) selectedRoom = "utama"
+                                    syncOnce(skipFingerprint = true)
+                                }
+                                showRoomDialog = false
+                            }
+                        ) {
+                            Text(Strings.tr(lang, "Hapus", "Delete"), color = palette.statusError)
+                        }
+                    }
+                    TextButton(
+                        onClick = {
+                            if (roomTitle.isNotBlank()) {
+                                scope.launch {
+                                    TalkClient.upsertRoom(
+                                        cfg.workerUrl,
+                                        token,
+                                        current?.id,
+                                        roomTitle.trim(),
+                                        roomColor,
+                                        selectedMuses.toList()
+                                    )
+                                    syncOnce(skipFingerprint = true)
+                                }
+                            }
+                            showRoomDialog = false
+                        }
+                    ) {
+                        Text(Strings.save(lang))
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRoomDialog = false }) { Text(Strings.cancel(lang)) }
+            }
         )
     }
 }

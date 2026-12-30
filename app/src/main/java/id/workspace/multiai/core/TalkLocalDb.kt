@@ -5,7 +5,7 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 
-class TalkLocalDb(context: Context) : SQLiteOpenHelper(context, "muse_talk_cache.db", null, 2) {
+class TalkLocalDb(context: Context) : SQLiteOpenHelper(context, "muse_talk_cache.db", null, 3) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -67,10 +67,36 @@ class TalkLocalDb(context: Context) : SQLiteOpenHelper(context, "muse_talk_cache
         )
         db.execSQL("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_messages_room_deleted ON messages(room, deleted, id)")
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS rooms (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                color TEXT NOT NULL,
+                assigned_members TEXT NOT NULL,
+                deleted INTEGER NOT NULL,
+                rev INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """.trimIndent()
+        )
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_messages_room_deleted ON messages(room, deleted, id)")
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS rooms (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                color TEXT NOT NULL,
+                assigned_members TEXT NOT NULL,
+                deleted INTEGER NOT NULL,
+                rev INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """.trimIndent()
+        )
     }
 
     fun getLastRev(): Long {
@@ -134,6 +160,18 @@ class TalkLocalDb(context: Context) : SQLiteOpenHelper(context, "muse_talk_cache
                     put("option_index", v.optionIndex)
                 }
                 db.insertWithOnConflict("votes", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            changes.rooms.forEach { r ->
+                val cv = ContentValues().apply {
+                    put("id", r.id)
+                    put("title", r.title)
+                    put("color", r.color)
+                    put("assigned_members", r.assignedMembers)
+                    put("deleted", r.deleted)
+                    put("rev", r.rev)
+                    put("updated_at", r.updatedAt)
+                }
+                db.insertWithOnConflict("rooms", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             }
             val metaCv = ContentValues().apply {
                 put("key", "last_rev")
@@ -271,5 +309,61 @@ class TalkLocalDb(context: Context) : SQLiteOpenHelper(context, "muse_talk_cache
 
     fun deleteStokLocal(id: String) {
         writableDatabase.delete("stok", "id = ?", arrayOf(id))
+    }
+
+    fun hasSyncedRooms(): Boolean {
+        readableDatabase.rawQuery("SELECT COUNT(*) FROM rooms", null).use { c ->
+            return c.moveToFirst() && c.getInt(0) > 0
+        }
+    }
+
+    fun replaceRooms(rooms: List<TalkRoom>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("rooms", null, null)
+            rooms.forEach { r ->
+                val cv = ContentValues().apply {
+                    put("id", r.id)
+                    put("title", r.title)
+                    put("color", r.color)
+                    put("assigned_members", r.assignedMembers)
+                    put("deleted", r.deleted)
+                    put("rev", r.rev)
+                    put("updated_at", r.updatedAt)
+                }
+                db.insertWithOnConflict("rooms", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun getRooms(): List<TalkRoom> {
+        val list = mutableListOf<TalkRoom>()
+        readableDatabase.rawQuery(
+            "SELECT id,title,color,assigned_members,deleted,rev,updated_at FROM rooms WHERE deleted = 0 ORDER BY CASE WHEN id = 'utama' THEN 0 ELSE 1 END, id ASC",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    TalkRoom(
+                        id = c.getString(0),
+                        title = c.getString(1),
+                        color = c.getString(2),
+                        assignedMembers = c.getString(3),
+                        deleted = c.getInt(4),
+                        rev = c.getLong(5),
+                        updatedAt = c.getString(6)
+                    )
+                )
+            }
+        }
+        return if (list.isNotEmpty()) list else listOf(
+            TalkRoom(id = "utama", title = "Ruang Utama", color = "#059669"),
+            TalkRoom(id = "konten", title = "Divisi Konten", color = "#4F46E5"),
+            TalkRoom(id = "teknis", title = "Divisi Teknis", color = "#0891B2")
+        )
     }
 }

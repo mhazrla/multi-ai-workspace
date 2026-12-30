@@ -7,12 +7,15 @@ import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import id.workspace.multiai.core.SecureVault
 import id.workspace.multiai.core.TalkClient
+import id.workspace.multiai.core.TalkLocalDb
 import id.workspace.multiai.core.WorkspaceStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 
 object TalkSyncBus {
     @Volatile
@@ -42,6 +45,20 @@ class SlotraFcmService : FirebaseMessagingService() {
 
     override fun onMessageReceived(message: RemoteMessage) {
         super.onMessageReceived(message)
+        runBlocking(Dispatchers.IO) {
+            withTimeoutOrNull(4_000L) {
+                val settings = WorkspaceStore.getSettings(applicationContext)
+                val cfg = settings.talkConfig
+                val roomToken = SecureVault.decrypt(cfg.encryptedToken)
+                if (cfg.workerUrl.isNotBlank() && roomToken.isNotBlank()) {
+                    val db = TalkLocalDb(applicationContext)
+                    val lastRev = db.getLastRev()
+                    TalkClient.fetchChanges(cfg.workerUrl, roomToken, lastRev).onSuccess { delta ->
+                        db.applyChanges(delta)
+                    }
+                }
+            }
+        }
         TalkSyncBus.notifyIncoming()
         if (!TalkSyncBus.isChatScreenActive) {
             val sender = message.data["sender"]

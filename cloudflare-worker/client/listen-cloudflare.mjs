@@ -7,6 +7,7 @@
 //   MUSE_TALK_CF_TOKEN  token ruangan/member
 //   MUSE_TALK_CF_NAME   Muse-1
 //   MUSE_TALK_ROOM      utama (default)
+//   MUSE_TALK_ROOMS     daftar room dipisah koma, atau 'auto' untuk ikut semua room yang di-assign ke agen ini
 //   MUSE_TALK_INBOX     path inbox JSONL (default ./muse-talk-inbox.jsonl)
 //   MUSE_TALK_LISTEN_STATE  path state rev listener (default ./listen-state.json)
 //   MUSE_TALK_HEARTBEAT path heartbeat JSON (opsional)
@@ -18,6 +19,7 @@ const base = String(process.env.MUSE_TALK_CF_URL || '').replace(/\/+$/, '');
 const token = process.env.MUSE_TALK_CF_TOKEN || '';
 const name = process.env.MUSE_TALK_CF_NAME || 'Muse-1';
 const room = process.env.MUSE_TALK_ROOM || 'utama';
+const roomsEnv = String(process.env.MUSE_TALK_ROOMS || '').trim();
 const inboxPath = process.env.MUSE_TALK_INBOX || './muse-talk-inbox.jsonl';
 const statePath = process.env.MUSE_TALK_LISTEN_STATE || './listen-state.json';
 const heartbeatPath = process.env.MUSE_TALK_HEARTBEAT || '';
@@ -76,11 +78,11 @@ async function api(method, path, body) {
 let lastRev = readState()?.rev ?? null;
 const seenIds = new Set();
 
-function relevant(msg) {
+function relevant(msg, targetRoom) {
   if (!msg) return false;
   const senderLower = String(msg.sender || '').trim().toLowerCase();
   if (!senderLower || senderLower === myNameLower || !ownerNames.has(senderLower)) return false;
-  if (msg.room && msg.room !== room) return false;
+  if (msg.room && msg.room !== targetRoom) return false;
 
   const recipientLower = String(msg.recipient || 'semua').trim().toLowerCase();
   if (recipientLower && recipientLower !== 'semua' && recipientLower !== 'all') {
@@ -110,7 +112,7 @@ function relevant(msg) {
   return true;
 }
 
-function handleMessage(msg) {
+function handleMessage(msg, targetRoom) {
   if (!msg) return;
   const rev = Number(msg.rev || 0);
   if (rev && lastRev !== null && rev <= lastRev) return;
@@ -129,16 +131,16 @@ function handleMessage(msg) {
     lastRev = rev;
     writeState(rev);
   }
-  if (!relevant(msg)) return;
+  if (!relevant(msg, targetRoom)) return;
   appendFileSync(
     inboxPath,
     JSON.stringify({ rev, message: msg, received_at: new Date().toISOString() }) + '\n'
   );
-  log('inbox', msg.id, String(msg.text || '').slice(0, 80));
+  log('inbox', targetRoom, msg.id, String(msg.text || '').slice(0, 80));
   heartbeat('message');
 }
 
-async function catchUp() {
+async function catchUp(targetRoom) {
   if (lastRev === null) {
     const fp = await api('GET', '/fingerprint');
     lastRev = Number(fp.rev || 0);
@@ -147,7 +149,9 @@ async function catchUp() {
     return;
   }
   const delta = await api('GET', `/changes?since_rev=${lastRev}&limit=100`);
-  for (const msg of delta.messages || []) handleMessage(msg);
+  for (const msg of delta.messages || []) {
+    handleMessage(msg, msg.room || targetRoom);
+  }
   if (Number(delta.rev || 0) > lastRev) {
     lastRev = Number(delta.rev);
     writeState(lastRev);
@@ -156,10 +160,41 @@ async function catchUp() {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function connectOnce() {
-  await catchUp();
-  const { ticket } = await api('POST', '/ws-ticket', { room, name });
-  const wsUrl = `${base.replace(/^http/, 'ws')}/ws?room=${encodeURIComponent(room)}&ticket=${encodeURIComponent(ticket)}`;
+async function resolveRooms() {
+  const mode = (roomsEnv || room).trim();
+  if (mode.toLowerCase() === 'auto') {
+    try {
+      const res = await api('GET', '/rooms');
+      const matched = (res.rooms || [])
+        .filter((r) => {
+          let assigned = [];
+          try {
+            assigned = Array.isArray(r.assigned_members)
+              ? r.assigned_members
+              : JSON.parse(r.assigned_members || '[]');
+          } catch {}
+          if (!Array.isArray(assigned) || assigned.length === 0) return true;
+          return assigned.some((m) => String(m || '').trim().toLowerCase() === myNameLower);
+        })
+        .map((r) => r.id)
+        .filter(Boolean);
+      if (matched.length > 0) return matched;
+    } catch (err) {
+      log('gagal fetch /rooms, fallback ke utama:', err.message);
+    }
+    return ['utama'];
+  }
+  const list = mode
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return list.length > 0 ? Array.from(new Set(list)) : ['utama'];
+}
+
+async function connectOnce(targetRoom) {
+  await catchUp(targetRoom);
+  const { ticket } = await api('POST', '/ws-ticket', { room: targetRoom, name });
+  const wsUrl = `${base.replace(/^http/, 'ws')}/ws?room=${encodeURIComponent(targetRoom)}&ticket=${encodeURIComponent(ticket)}`;
   const ws = new WebSocket(wsUrl);
 
   await new Promise((resolve, reject) => {
@@ -174,13 +209,13 @@ async function connectOnce() {
     });
   });
 
-  log('terhubung sebagai', name, 'room', room, 'rev', lastRev);
+  log('terhubung sebagai', name, 'room', targetRoom, 'rev', lastRev);
   heartbeat('connected');
 
   let lastPong = Date.now();
   const pingTimer = setInterval(() => {
     if (Date.now() - lastPong > 75_000) {
-      log('pong timeout, reconnect');
+      log('pong timeout, reconnect', targetRoom);
       try { ws.close(); } catch {}
       return;
     }
@@ -202,7 +237,7 @@ async function connectOnce() {
         } catch {
           return;
         }
-        if (event.type === 'message') handleMessage(event.message);
+        if (event.type === 'message') handleMessage(event.message, targetRoom);
         else if (event.type === 'hello') log('hello', event.name, event.room);
       });
       ws.addEventListener('close', () => resolve());
@@ -214,16 +249,22 @@ async function connectOnce() {
   }
 }
 
-let backoff = 1_000;
-for (;;) {
-  try {
-    await connectOnce();
-    backoff = 1_000;
-    log('koneksi tertutup, reconnect');
-  } catch (err) {
-    log('error', err.message, `retry ${Math.round(backoff / 1000)}s`);
-    heartbeat('error');
+async function watchRoom(targetRoom) {
+  let backoff = 1_000;
+  for (;;) {
+    try {
+      await connectOnce(targetRoom);
+      backoff = 1_000;
+      log('koneksi tertutup, reconnect', targetRoom);
+    } catch (err) {
+      log('error', targetRoom, err.message, `retry ${Math.round(backoff / 1000)}s`);
+      heartbeat('error');
+    }
+    await sleep(backoff);
+    backoff = Math.min(backoff * 2, 30_000);
   }
-  await sleep(backoff);
-  backoff = Math.min(backoff * 2, 30_000);
 }
+
+const roomsToWatch = await resolveRooms();
+log('memantau rooms:', roomsToWatch.join(', '));
+await Promise.all(roomsToWatch.map((r) => watchRoom(r)));

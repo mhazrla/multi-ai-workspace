@@ -80,6 +80,17 @@ data class TalkVote(
 )
 
 @Serializable
+data class TalkRoom(
+    val id: String = "",
+    val title: String = "",
+    val color: String = "#059669",
+    @SerialName("assigned_members") val assignedMembers: String = "[]",
+    val deleted: Int = 0,
+    val rev: Long = 0L,
+    @SerialName("updated_at") val updatedAt: String = ""
+)
+
+@Serializable
 data class TalkChangesResponse(
     val ok: Boolean = false,
     val rev: Long = 0L,
@@ -87,5 +98,6 @@ data class TalkChangesResponse(
     val members: List<TalkMember> = emptyList(),
     val stok: List<TalkStokItem> = emptyList(),
     val reactions: List<TalkReaction> = emptyList(),
-    val votes: List<TalkVote> = emptyList()
+    val votes: List<TalkVote> = emptyList(),
+    val rooms: List<TalkRoom> = emptyList()
 )
