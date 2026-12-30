@@ -74,6 +74,7 @@ import id.workspace.multiai.core.TalkMember
 import id.workspace.multiai.core.TalkMessage
 import id.workspace.multiai.core.TalkStokItem
 import id.workspace.multiai.core.TalkVote
+import id.workspace.multiai.service.TalkSyncBus
 import id.workspace.multiai.ui.components.AppIcons
 import id.workspace.multiai.ui.theme.LocalWorkspacePalette
 import kotlinx.coroutines.Dispatchers
@@ -216,10 +217,15 @@ fun TalkScreen(
     val listState = rememberLazyListState()
 
     LaunchedEffect(viewMode) {
-        onInChatRoomChanged(viewMode == 3)
+        val inRoom = (viewMode == 3)
+        TalkSyncBus.isChatScreenActive = inRoom
+        onInChatRoomChanged(inRoom)
     }
     DisposableEffect(Unit) {
-        onDispose { onInChatRoomChanged(false) }
+        onDispose {
+            TalkSyncBus.isChatScreenActive = false
+            onInChatRoomChanged(false)
+        }
     }
     BackHandler(enabled = viewMode == 3) {
         viewMode = 0
@@ -279,6 +285,12 @@ fun TalkScreen(
             syncOnce()
             idleTicks = if (messages.size == prevCount) idleTicks + 1 else 0
             delay(if (idleTicks >= 3) 30_000L else 12_000L)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        TalkSyncBus.incomingEvents.collect {
+            syncOnce()
         }
     }
 
@@ -434,7 +446,7 @@ fun TalkScreen(
 
             // Tag Anggota (@mention) strip: opens via '@' button OR when typing '@'
             val tagCandidates = remember(members, slots, profiles) {
-                val names = linkedSetOf("semua")
+                val names = linkedSetOf("semua", "ai", "muse")
                 members.forEach { if (it.name.isNotBlank()) names.add(it.name) }
                 slots.forEach { s ->
                     val n = if (s.customRenamed) s.name else (profiles[s.slotId]?.detectedName?.ifBlank { s.name } ?: s.name)

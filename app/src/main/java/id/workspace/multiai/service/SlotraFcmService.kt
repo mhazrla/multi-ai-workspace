@@ -11,7 +11,18 @@ import id.workspace.multiai.core.WorkspaceStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
+
+object TalkSyncBus {
+    @Volatile
+    var isChatScreenActive: Boolean = false
+    val incomingEvents = MutableSharedFlow<Long>(extraBufferCapacity = 16)
+
+    fun notifyIncoming() {
+        incomingEvents.tryEmit(System.currentTimeMillis())
+    }
+}
 
 class SlotraFcmService : FirebaseMessagingService() {
 
@@ -31,13 +42,16 @@ class SlotraFcmService : FirebaseMessagingService() {
 
     override fun onMessageReceived(message: RemoteMessage) {
         super.onMessageReceived(message)
-        val sender = message.data["sender"]
-            ?: message.notification?.title?.removePrefix("Slotra Talk · ")
-            ?: "Slotra Talk"
-        val body = message.data["text"]
-            ?: message.notification?.body
-            ?: ""
-        TalkSyncWorker.postNotification(applicationContext, sender, body)
+        TalkSyncBus.notifyIncoming()
+        if (!TalkSyncBus.isChatScreenActive) {
+            val sender = message.data["sender"]
+                ?: message.notification?.title?.removePrefix("Slotra Talk · ")
+                ?: "Slotra Talk"
+            val body = message.data["text"]
+                ?: message.notification?.body
+                ?: ""
+            TalkSyncWorker.postNotification(applicationContext, sender, body)
+        }
     }
 
     companion object {

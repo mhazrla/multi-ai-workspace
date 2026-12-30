@@ -134,6 +134,113 @@ async function sendFcmPushForMessage(env, sender, room, text) {
   );
 }
 
+function shouldTriggerAiBot(text, mentions, kind, sender, botName) {
+  if (kind === 'ai_reply') return false;
+  if (String(sender || '').toLowerCase() === botName.toLowerCase()) return false;
+  if (/(^|\s)@(ai|muse|bot)\b/i.test(String(text || ''))) return true;
+  if (Array.isArray(mentions)) {
+    return mentions.some((m) => /^(ai|muse|bot)$/i.test(String(m || '').trim()));
+  }
+  return false;
+}
+
+async function callFreeAiApi(env, roomHistory, userSender, userText) {
+  const systemPrompt =
+    'Kamu adalah asisten AI tim di grup Slotra Talk. Jawab dalam bahasa Indonesia dengan singkat, jelas, dan membantu.';
+  const contextLines = roomHistory
+    .map((m) => `${m.sender}: ${String(m.text || '').slice(0, 500)}`)
+    .join('\n');
+  const prompt = contextLines
+    ? `Percakapan terakhir:\n${contextLines}\n\nPesan terbaru dari ${userSender}: ${userText}`
+    : `Pesan dari ${userSender}: ${userText}`;
+
+  if (env.GEMINI_API_KEY) {
+    const model = env.GEMINI_MODEL || 'gemini-2.5-flash';
+    const resp = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-goog-api-key': env.GEMINI_API_KEY,
+        },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents: [{ role: 'user', parts: [{ text: prompt }] }],
+          generationConfig: { maxOutputTokens: 512, temperature: 0.6 },
+        }),
+      }
+    );
+    if (!resp.ok) return '';
+    const data = await resp.json();
+    const parts = data?.candidates?.[0]?.content?.parts || [];
+    return parts.map((p) => p?.text || '').join('').trim();
+  }
+
+  if (env.GROQ_API_KEY) {
+    const model = env.GROQ_MODEL || 'llama-3.3-70b-versatile';
+    const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${env.GROQ_API_KEY}`,
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: 512,
+        temperature: 0.6,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: prompt },
+        ],
+      }),
+    });
+    if (!resp.ok) return '';
+    const data = await resp.json();
+    return String(data?.choices?.[0]?.message?.content || '').trim();
+  }
+
+  return '';
+}
+
+async function handleAiBotReply(env, room, triggerMsgId, triggerSender, triggerText) {
+  const botName = env.AI_BOT_NAME || 'Muse-AI';
+  const histRes = await env.DB.prepare(
+    'SELECT sender, text FROM messages WHERE room = ? AND deleted = 0 ORDER BY id DESC LIMIT 8'
+  )
+    .bind(room)
+    .all();
+  const roomHistory = (histRes.results || []).reverse();
+  const reply = await callFreeAiApi(env, roomHistory, triggerSender, triggerText);
+  if (!reply) return;
+
+  const now = nowIso();
+  const rev = await nextRev(env);
+  const cid = `ai-${crypto.randomUUID()}`;
+  const mentions = JSON.stringify([triggerSender]);
+  const payload = JSON.stringify({ replyTo: triggerMsgId, kind: 'ai_reply' });
+
+  await env.DB.prepare(
+    `INSERT INTO messages (cid, room, sender, recipient, kind, text, reply_to, mentions, payload, rev, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 'ai_reply', ?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(cid, room, botName, triggerSender, reply, triggerMsgId, mentions, payload, rev, now, now)
+    .run();
+
+  await env.DB.prepare(
+    `INSERT INTO members (name, role, divisi, status_kind, status_text, status_at, last_seen, payload, rev, created_at, updated_at)
+     VALUES (?, 'agent', 'AI', 'online', 'Siap membalas @ai / @muse', ?, ?, '{}', ?, ?, ?)
+     ON CONFLICT(name) DO UPDATE SET
+       last_seen = excluded.last_seen,
+       rev = excluded.rev,
+       updated_at = excluded.updated_at`
+  )
+    .bind(botName, now, now, rev, now, now)
+    .run();
+
+  await sendFcmPushForMessage(env, botName, room, reply);
+}
+
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
@@ -363,7 +470,13 @@ export default {
         .bind(res.meta.last_row_id)
         .first();
       if (ctx && typeof ctx.waitUntil === 'function') {
-        ctx.waitUntil(sendFcmPushForMessage(env, sender, room, text));
+        const parsedMentions = Array.isArray(body.mentions) ? body.mentions : [];
+        const botName = env.AI_BOT_NAME || 'Muse-AI';
+        const tasks = [sendFcmPushForMessage(env, sender, room, text)];
+        if (shouldTriggerAiBot(text, parsedMentions, kind, sender, botName)) {
+          tasks.push(handleAiBotReply(env, room, inserted.id, sender, text));
+        }
+        ctx.waitUntil(Promise.allSettled(tasks));
       }
       return json({ ok: true, message: inserted, rev }, 201);
     }
