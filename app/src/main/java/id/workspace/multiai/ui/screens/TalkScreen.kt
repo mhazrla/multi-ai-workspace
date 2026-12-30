@@ -446,7 +446,7 @@ fun TalkScreen(
 
             // Tag Anggota (@mention) strip: opens via '@' button OR when typing '@'
             val tagCandidates = remember(members, slots, profiles) {
-                val names = linkedSetOf("semua", "ai", "muse")
+                val names = linkedSetOf("semua")
                 members.forEach { if (it.name.isNotBlank()) names.add(it.name) }
                 slots.forEach { s ->
                     val n = if (s.customRenamed) s.name else (profiles[s.slotId]?.detectedName?.ifBlank { s.name } ?: s.name)
