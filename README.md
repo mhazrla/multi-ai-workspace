@@ -12,11 +12,29 @@ A 100% free, open-source, clean-room Android application for managing multiple i
 
 ## Building the APK (GitHub Actions)
 - Pushing to the `main` branch triggers `.github/workflows/android-build.yml` to build both Debug and Release APKs.
-- For consistent updates without package signature conflicts, configure these optional GitHub Repository Secrets for permanent Release signing:
-  - `KEYSTORE_BASE64`
-  - `KEYSTORE_PASSWORD`
-  - `KEY_ALIAS`
-  - `KEY_PASSWORD`
+- For consistent updates without package signature conflicts, configure permanent Release signing:
+  1. **Generate a permanent JKS keystore** (keep this file backed up offline and **never** commit `.jks` or `.keystore` files to Git):
+     ```bash
+     keytool -genkeypair -v \
+       -keystore slotra-release.jks \
+       -alias slotra \
+       -keyalg RSA -keysize 2048 -validity 10000 \
+       -dname "CN=Slotra, O=Slotra, C=ID"
+     ```
+  2. **Base64-encode the keystore:**
+     - Linux / macOS:
+       ```bash
+       base64 -w 0 slotra-release.jks
+       ```
+     - Windows PowerShell:
+       ```powershell
+       [Convert]::ToBase64String([IO.File]::ReadAllBytes("slotra-release.jks")) | Set-Clipboard
+       ```
+  3. **Add 4 secrets** under **GitHub Repo → Settings → Secrets and variables → Actions**:
+     - `KEYSTORE_BASE64` — Base64 string of `slotra-release.jks`
+     - `KEYSTORE_PASSWORD` — Your keystore password
+     - `KEY_ALIAS` — `slotra`
+     - `KEY_PASSWORD` — Your key password
 
 ## Self-Hosting Slotra Talk (Cloudflare Workers + D1)
 1. Navigate to `cloudflare-worker/` and copy the example config:
