@@ -77,6 +77,7 @@ import id.workspace.multiai.core.TalkStokItem
 import id.workspace.multiai.core.TalkVote
 import id.workspace.multiai.service.TalkSyncBus
 import id.workspace.multiai.ui.components.AppIcons
+import id.workspace.multiai.ui.components.SlotAvatar
 import id.workspace.multiai.ui.theme.LocalWorkspacePalette
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -253,6 +254,28 @@ fun TalkScreen(
             val slotTag = idx?.let { slotTagByIndex[it] }
             if (!slotTag.isNullOrBlank() && m.name.isNotBlank()) {
                 map[m.name.trim().lowercase()] = slotTag
+            }
+        }
+        map
+    }
+
+    val memberSlotMap = remember(members, slots, profiles) {
+        val map = mutableMapOf<String, SlotItem>()
+        val museByIndex = mutableMapOf<Int, SlotItem>()
+        slots.forEach { s ->
+            if (s.providerId == "muse") museByIndex[s.index] = s
+            val effectiveName = if (s.customRenamed) s.name else (profiles[s.slotId]?.detectedName?.ifBlank { s.name } ?: s.name)
+            listOf(s.name, effectiveName, effectiveName.replace(" ", "-"), "Muse-${s.index}")
+                .map { it.trim().lowercase() }
+                .filter { it.isNotBlank() }
+                .forEach { key -> map[key] = s }
+        }
+        members.forEach { m ->
+            val match = Regex("^muse[-_\\s]?(\\d+)$", RegexOption.IGNORE_CASE).find(m.statusText.trim())
+            val idx = match?.groupValues?.getOrNull(1)?.toIntOrNull()
+            val slot = idx?.let { museByIndex[it] }
+            if (slot != null && m.name.isNotBlank()) {
+                map[m.name.trim().lowercase()] = slot
             }
         }
         map
@@ -495,11 +518,14 @@ fun TalkScreen(
                             (cfg.role == "admin" && prev.sender.equals("Admin", ignoreCase = true)))
                         val sameSender = prev != null && prev.sender == msg.sender && prevOutgoing == isOutgoing
 
+                        val matchedSlot = memberSlotMap[msg.sender.trim().lowercase()]
                         WhatsAppBubble(
                             msg = msg,
                             isOutgoing = isOutgoing,
                             sameSender = sameSender,
                             senderDivisi = memberDivisiMap[msg.sender.trim().lowercase()].orEmpty(),
+                            avatarSlotId = matchedSlot?.slotId,
+                            avatarUpdatedAt = matchedSlot?.let { profiles[it.slotId]?.updatedAt ?: 0L } ?: 0L,
                             votes = votesMap[msg.id].orEmpty(),
                             isAdmin = cfg.role == "admin",
                             onVote = { optIdx ->
@@ -882,6 +908,7 @@ fun TalkScreen(
                     ) {
                         items(members, key = { it.name }) { m ->
                             val avatarColor = MemberAvatarPalette[abs(m.name.hashCode()) % MemberAvatarPalette.size]
+                            val matchedSlot = memberSlotMap[m.name.trim().lowercase()]
                             val resolvedTag = memberDivisiMap[m.name.trim().lowercase()] ?: m.divisi.trim()
                             val displayTitle = if (resolvedTag.isNotBlank()) "${m.name} ($resolvedTag)" else m.name
                             Surface(
@@ -896,15 +923,25 @@ fun TalkScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier.fillMaxWidth().padding(14.dp)
                                 ) {
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier.size(40.dp).clip(CircleShape).background(avatarColor)
-                                    ) {
-                                        Text(
-                                            text = m.name.firstOrNull()?.uppercaseChar()?.toString() ?: "?",
-                                            color = Color.White,
-                                            fontWeight = FontWeight.Bold
+                                    if (matchedSlot != null) {
+                                        SlotAvatar(
+                                            slotId = matchedSlot.slotId,
+                                            displayName = m.name,
+                                            colorIndex = matchedSlot.avatarColorIndex,
+                                            size = 40.dp,
+                                            avatarUpdatedAt = profiles[matchedSlot.slotId]?.updatedAt ?: 0L
                                         )
+                                    } else {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier.size(40.dp).clip(CircleShape).background(avatarColor)
+                                        ) {
+                                            Text(
+                                                text = m.name.firstOrNull()?.uppercaseChar()?.toString() ?: "?",
+                                                color = Color.White,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
                                     }
                                     Spacer(Modifier.width(12.dp))
                                     Column(modifier = Modifier.weight(1f)) {
@@ -1254,6 +1291,8 @@ private fun WhatsAppBubble(
     isOutgoing: Boolean,
     sameSender: Boolean,
     senderDivisi: String = "",
+    avatarSlotId: String? = null,
+    avatarUpdatedAt: Long = 0L,
     votes: List<TalkVote>,
     isAdmin: Boolean,
     onVote: (Int) -> Unit,
@@ -1284,6 +1323,16 @@ private fun WhatsAppBubble(
         if (!isOutgoing) {
             if (sameSender) {
                 Spacer(Modifier.width(36.dp))
+            } else if (!avatarSlotId.isNullOrBlank()) {
+                Box(modifier = Modifier.padding(end = 8.dp)) {
+                    SlotAvatar(
+                        slotId = avatarSlotId,
+                        displayName = msg.sender,
+                        colorIndex = abs(msg.sender.hashCode()),
+                        size = 28.dp,
+                        avatarUpdatedAt = avatarUpdatedAt
+                    )
+                }
             } else {
                 val avatarColor = MemberAvatarPalette[abs(msg.sender.hashCode()) % MemberAvatarPalette.size]
                 Box(

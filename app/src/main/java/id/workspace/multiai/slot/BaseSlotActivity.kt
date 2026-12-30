@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
@@ -572,14 +573,25 @@ abstract class BaseSlotActivity : ComponentActivity() {
 
         persistProfile()
 
+        fun isValidImageBytes(bytes: ByteArray): Boolean {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            return opts.outWidth > 0 && opts.outHeight > 0
+        }
+
         val avatarOut = WorkspaceStore.avatarFile(this, slotId)
+        val hasValidAvatar = avatarOut.exists() && avatarOut.length() > 0L && runCatching {
+            val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(avatarOut.absolutePath, o)
+            o.outWidth > 0 && o.outHeight > 0
+        }.getOrDefault(false)
         val urlChanged = finalAvatar.isNotBlank() && finalAvatar != existing?.avatarUrl
-        if (finalAvatar.startsWith("data:image/") && finalAvatar.contains(";base64,") && (!avatarOut.exists() || urlChanged)) {
+        if (finalAvatar.startsWith("data:image/") && finalAvatar.contains(";base64,") && (!hasValidAvatar || urlChanged)) {
             lifecycleScope.launch(Dispatchers.IO) {
                 runCatching {
                     val b64 = finalAvatar.substringAfter(";base64,")
                     val bytes = Base64.decode(b64, Base64.DEFAULT)
-                    if (bytes.size in 100..1_048_576) {
+                    if (bytes.size in 100..1_048_576 && isValidImageBytes(bytes)) {
                         val tmp = File(avatarOut.parentFile, "${avatarOut.name}.tmp")
                         tmp.writeBytes(bytes)
                         if (!tmp.renameTo(avatarOut)) {
@@ -590,7 +602,7 @@ abstract class BaseSlotActivity : ComponentActivity() {
                     }
                 }
             }
-        } else if (isSafePublicAvatarUrl(finalAvatar) && (!avatarOut.exists() || urlChanged)) {
+        } else if (isSafePublicAvatarUrl(finalAvatar) && (!hasValidAvatar || urlChanged)) {
             val cookie = CookieManager.getInstance().getCookie(finalAvatar)
             val ua = buildUserAgent(desktopModeState.value)
             val referer = provider.homeUrl
@@ -605,7 +617,7 @@ abstract class BaseSlotActivity : ComponentActivity() {
                     downloadHttpClient.newCall(req).execute().use { resp ->
                         if (resp.isSuccessful) {
                             val bytes = resp.body?.bytes()
-                            if (bytes != null && bytes.size in 100..1_048_576) {
+                            if (bytes != null && bytes.size in 100..1_048_576 && isValidImageBytes(bytes)) {
                                 val tmp = File(avatarOut.parentFile, "${avatarOut.name}.tmp")
                                 tmp.writeBytes(bytes)
                                 if (!tmp.renameTo(avatarOut)) {
@@ -1320,7 +1332,7 @@ abstract class BaseSlotActivity : ComponentActivity() {
               function extractFromObj(obj, depth) {
                 if (!obj || typeof obj !== 'object' || depth > 4) return null;
                 const nameKeys = ['displayName', 'display_name', 'full_name', 'fullName', 'agent_name', 'agentName', 'name', 'username', 'nickname'];
-                const avatarKeys = ['avatar_url', 'avatarUrl', 'avatar', 'picture', 'photoURL', 'photo_url', 'profile_image', 'image'];
+                const avatarKeys = ['avatar_url', 'avatarUrl', 'avatar', 'picture', 'photoURL', 'photo_url', 'photo', 'profile_image', 'profileImage', 'image_url', 'imageUrl', 'image', 'icon_url', 'iconUrl', 'icon', 'headshot', 'portrait'];
                 let foundName = '';
                 let foundAvatar = '';
                 for (const k of nameKeys) {
@@ -1380,6 +1392,22 @@ abstract class BaseSlotActivity : ComponentActivity() {
                 }
               }
 
+              function imgToDataUrl(img) {
+                try {
+                  if (!img || !img.complete || !img.naturalWidth) return '';
+                  const c = document.createElement('canvas');
+                  c.width = 128;
+                  c.height = 128;
+                  const ctx = c.getContext('2d');
+                  if (!ctx) return '';
+                  ctx.drawImage(img, 0, 0, 128, 128);
+                  const d = c.toDataURL('image/png');
+                  return d && d.startsWith('data:image/png;base64,') ? d : '';
+                } catch (_) {
+                  return '';
+                }
+              }
+
               function scanDom() {
                 try {
                   let bestImg = '';
@@ -1391,13 +1419,21 @@ abstract class BaseSlotActivity : ComponentActivity() {
                     if (!src) continue;
                     const rect = img.getBoundingClientRect();
                     const meta = ((img.alt || '') + ' ' + (img.className || '') + ' ' + (img.getAttribute('aria-label') || '') + ' ' + (img.getAttribute('title') || '')).toLowerCase();
-                    const looksLikeAvatarMeta = /(avatar|profile|user|account)/.test(meta);
-                    const looksLikeAvatarUrl = /(avatar|googleusercontent|gravatar|profile|clerk|cloudinary|fbcdn)/.test(src.toLowerCase());
+                    const parentMeta = ((img.parentElement && img.parentElement.className) || '').toLowerCase();
+                    const looksLikeAvatarMeta = /(avatar|profile|user|account)/.test(meta + ' ' + parentMeta);
+                    const looksLikeAvatarUrl = /(muse|storage\.googleapis|s3\.|r2\.|cloudfront|supabase|avatar|googleusercontent|gravatar|profile|clerk|cloudinary|fbcdn)/.test(src.toLowerCase());
                     if (rect.width === 0 && !looksLikeAvatarMeta && !looksLikeAvatarUrl) continue;
-                    if (rect.width > 140) continue;
+                    if (rect.width > 140 || (rect.width > 0 && rect.width < 18)) continue;
+                    const style = window.getComputedStyle(img);
+                    const pStyle = img.parentElement ? window.getComputedStyle(img.parentElement) : null;
+                    const isCircular = /rounded-full|circle|avatar/.test(meta + ' ' + parentMeta) ||
+                      (rect.width >= 20 && (parseFloat(style.borderTopLeftRadius) >= rect.width * 0.35 ||
+                        (pStyle && parseFloat(pStyle.borderTopLeftRadius) >= rect.width * 0.35)));
                     let score = 0;
                     if (looksLikeAvatarMeta) score += 5;
                     if (looksLikeAvatarUrl) score += 4;
+                    if (isCircular && rect.width >= 20 && rect.width <= 120) score += 3;
+                    if (img.closest && img.closest('header, nav, aside')) score += 2;
                     if (rect.width >= 18 && rect.height >= 18) {
                       if (rect.top < 120 || rect.bottom > window.innerHeight - 140) score += 2;
                       if (Math.abs(rect.width - rect.height) <= 4) score += 2;
@@ -1406,6 +1442,24 @@ abstract class BaseSlotActivity : ComponentActivity() {
                       bestScore = score;
                       bestImg = src;
                       bestImgEl = img;
+                    }
+                  }
+
+                  if (bestScore < 3) {
+                    const bgNodes = Array.from(document.querySelectorAll('header *, nav *, aside *, button, [class*="avatar"], [class*="profile"]')).slice(0, 80);
+                    for (const el of bgNodes) {
+                      const st = window.getComputedStyle(el);
+                      const bg = st && st.backgroundImage ? st.backgroundImage : '';
+                      const m = bg.match(/^url\(["']?(.+?)["']?\)$/);
+                      if (!m) continue;
+                      const src = resolveUrl(m[1]);
+                      if (!src) continue;
+                      const rect = el.getBoundingClientRect();
+                      if (rect.width < 20 || rect.width > 120) continue;
+                      bestImg = src;
+                      bestScore = 3;
+                      bestImgEl = null;
+                      break;
                     }
                   }
 
@@ -1437,8 +1491,9 @@ abstract class BaseSlotActivity : ComponentActivity() {
                       bestName = cleanName(bestImgEl.parentElement.innerText || '');
                     }
                   }
-                  if (bestScore >= 4 || bestName) {
-                    postProfile(bestName, bestScore >= 4 ? bestImg : '');
+                  if (bestScore >= 3 || bestName) {
+                    const captured = (bestScore >= 3 && bestImgEl) ? (imgToDataUrl(bestImgEl) || bestImg) : (bestScore >= 3 ? bestImg : '');
+                    postProfile(bestName, captured);
                   }
                 } catch (_) {}
               }
@@ -1450,7 +1505,7 @@ abstract class BaseSlotActivity : ComponentActivity() {
                   const p = origFetch.apply(this, arguments);
                   try {
                     const url = typeof arguments[0] === 'string' ? arguments[0] : (arguments[0] && arguments[0].url) || '';
-                    if (/(me|user|profile|account|session|auth|bootstrap|init|whoami)/i.test(url)) {
+                    if (/(me|user|profile|account|session|auth|bootstrap|init|whoami|agent|bot|persona|workspace|character|muse|config)/i.test(url)) {
                       p.then(function(resp) {
                         if (!resp || !resp.ok) return;
                         const ct = (resp.headers && resp.headers.get('content-type')) || '';
@@ -1477,7 +1532,7 @@ abstract class BaseSlotActivity : ComponentActivity() {
                 XMLHttpRequest.prototype.send = function() {
                   try {
                     const url = this.__slotraUrl || '';
-                    if (/(me|user|profile|account|session|auth|bootstrap|init|whoami)/i.test(url)) {
+                    if (/(me|user|profile|account|session|auth|bootstrap|init|whoami|agent|bot|persona|workspace|character|muse|config)/i.test(url)) {
                       this.addEventListener('load', function() {
                         try {
                           if (this.status >= 200 && this.status < 300 && typeof this.responseText === 'string' && this.responseText[0] === '{') {
