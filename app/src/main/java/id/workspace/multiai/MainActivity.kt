@@ -47,10 +47,13 @@ import id.workspace.multiai.core.PoolManager
 import id.workspace.multiai.core.SecureVault
 import id.workspace.multiai.core.SlotUsageEstimate
 import id.workspace.multiai.core.Strings
+import id.workspace.multiai.core.TalkClient
+import id.workspace.multiai.core.TalkServerConfig
 import id.workspace.multiai.core.UpdateManifest
 import id.workspace.multiai.core.WebViewCompatCheck
 import id.workspace.multiai.core.WorkspaceStore
 import id.workspace.multiai.service.KeepAliveService
+import id.workspace.multiai.service.TalkSyncWorker
 import id.workspace.multiai.ui.components.AppIcons
 import id.workspace.multiai.ui.screens.AccountsScreen
 import id.workspace.multiai.ui.screens.ApiKeyVaultScreen
@@ -60,6 +63,7 @@ import id.workspace.multiai.ui.screens.MonitorScreen
 import id.workspace.multiai.ui.screens.OnboardingScreen
 import id.workspace.multiai.ui.screens.SessionsScreen
 import id.workspace.multiai.ui.screens.SettingsScreen
+import id.workspace.multiai.ui.screens.TalkScreen
 import id.workspace.multiai.ui.theme.LocalWorkspacePalette
 import id.workspace.multiai.ui.theme.WorkspaceTheme
 import kotlinx.coroutines.delay
@@ -320,18 +324,24 @@ class MainActivity : ComponentActivity() {
                                 NavigationBarItem(
                                     selected = currentTab == 1,
                                     onClick = { currentTab = 1 },
-                                    icon = { Icon(AppIcons.Monitor, contentDescription = null) },
-                                    label = { Text(Strings.tabMonitor(lang)) }
+                                    icon = { Icon(AppIcons.Chat, contentDescription = null) },
+                                    label = { Text(Strings.tabTalk(lang)) }
                                 )
                                 NavigationBarItem(
                                     selected = currentTab == 2,
                                     onClick = { currentTab = 2 },
-                                    icon = { Icon(AppIcons.Session, contentDescription = null) },
-                                    label = { Text(Strings.tabSessions(lang)) }
+                                    icon = { Icon(AppIcons.Monitor, contentDescription = null) },
+                                    label = { Text(Strings.tabMonitor(lang)) }
                                 )
                                 NavigationBarItem(
                                     selected = currentTab == 3,
                                     onClick = { currentTab = 3 },
+                                    icon = { Icon(AppIcons.Session, contentDescription = null) },
+                                    label = { Text(Strings.tabSessions(lang)) }
+                                )
+                                NavigationBarItem(
+                                    selected = currentTab == 4,
+                                    onClick = { currentTab = 4 },
                                     icon = { Icon(AppIcons.Settings, contentDescription = null) },
                                     label = { Text(Strings.tabSettings(lang)) }
                                 )
@@ -446,7 +456,12 @@ class MainActivity : ComponentActivity() {
                                     }
                                 )
 
-                                1 -> MonitorScreen(
+                                1 -> TalkScreen(
+                                    settings = settings,
+                                    onOpenSettings = { currentTab = 4 }
+                                )
+
+                                2 -> MonitorScreen(
                                     lang = lang,
                                     slots = slots,
                                     liveLeases = liveLeases,
@@ -458,7 +473,7 @@ class MainActivity : ComponentActivity() {
                                     }
                                 )
 
-                                2 -> SessionsScreen(
+                                3 -> SessionsScreen(
                                     lang = lang,
                                     liveLeases = liveLeases,
                                     onFreePool = { poolIdx ->
@@ -469,7 +484,7 @@ class MainActivity : ComponentActivity() {
                                     }
                                 )
 
-                                3 -> SettingsScreen(
+                                4 -> SettingsScreen(
                                     settings = settings,
                                     webViewStatus = webViewStatus,
                                     ipCheckResult = ipCheckResult,
@@ -591,7 +606,30 @@ class MainActivity : ComponentActivity() {
                                             startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                                         }
                                     },
-                                    onOpenApiKeyVault = { subScreen = SubScreen.API_VAULT }
+                                    onOpenApiKeyVault = { subScreen = SubScreen.API_VAULT },
+                                    onUpdateTalkConfig = { newCfg ->
+                                        scope.launch {
+                                            val tok = SecureVault.decrypt(newCfg.encryptedToken)
+                                            val detectedRole = if (newCfg.workerUrl.isNotBlank() && tok.isNotBlank()) {
+                                                TalkClient.testConnection(newCfg.workerUrl, tok)
+                                                    .getOrNull()?.role ?: newCfg.role
+                                            } else {
+                                                newCfg.role
+                                            }
+                                            val finalCfg = newCfg.copy(role = detectedRole)
+                                            WorkspaceStore.updateSettings(this@MainActivity) {
+                                                it.copy(talkConfig = finalCfg)
+                                            }
+                                            if (finalCfg.workerUrl.isNotBlank() && tok.isNotBlank()) {
+                                                TalkSyncWorker.schedule(this@MainActivity)
+                                            } else {
+                                                TalkSyncWorker.cancel(this@MainActivity)
+                                            }
+                                            snackbarHostState.showSnackbar(
+                                                Strings.tr(lang, "Konfigurasi Muse Talk disimpan.", "Muse Talk config saved.")
+                                            )
+                                        }
+                                    }
                                 )
                             }
                         }

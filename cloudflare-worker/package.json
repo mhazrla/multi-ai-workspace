@@ -1,0 +1,16 @@
+{
+  "name": "muse-talk-cloudflare-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Upgraded Muse Talk Cloudflare Worker + D1 backend (PRD v1.1)",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:migrate:local": "wrangler d1 migrations apply muse-talk --local",
+    "db:migrate:remote": "wrangler d1 migrations apply muse-talk --remote"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

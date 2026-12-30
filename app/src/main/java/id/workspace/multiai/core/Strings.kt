@@ -5,6 +5,7 @@ object Strings {
         if (lang == AppLanguage.EN) en else id
 
     fun tabAccounts(lang: AppLanguage) = tr(lang, "Akun", "Accounts")
+    fun tabTalk(lang: AppLanguage) = tr(lang, "Talk", "Talk")
     fun tabMonitor(lang: AppLanguage) = tr(lang, "Monitor", "Monitor")
     fun tabSessions(lang: AppLanguage) = tr(lang, "Sesi", "Sessions")
     fun tabSettings(lang: AppLanguage) = tr(lang, "Atur", "Settings")
@@ -125,6 +126,21 @@ object Strings {
     fun copied(lang: AppLanguage) = tr(lang, "Disalin ke clipboard.", "Copied to clipboard.")
     fun delete(lang: AppLanguage) = tr(lang, "Hapus", "Delete")
     fun back(lang: AppLanguage) = tr(lang, "Kembali", "Back")
+
+    // Phase 4: Muse Talk (Cloudflare Workers + D1)
+    fun talkTitle(lang: AppLanguage) = "Muse Talk"
+    fun talkSetupRequired(lang: AppLanguage) = tr(
+        lang,
+        "Muse Talk belum diatur. Ikuti 3 langkah berikut untuk menghubungkan Cloudflare Worker + D1 gratis milik tim Anda:",
+        "Muse Talk is not configured yet. Follow 3 steps to connect your team's free Cloudflare Worker + D1:"
+    )
+    fun talkOpenSettings(lang: AppLanguage) = tr(lang, "Buka Pengaturan Muse Talk", "Open Muse Talk Settings")
+    fun talkTestConnection(lang: AppLanguage) = tr(lang, "Uji Koneksi (/health → /fingerprint)", "Test Connection (/health → /fingerprint)")
+    fun talkQuotaExceeded(lang: AppLanguage) = tr(
+        lang,
+        "Kuota Cloudflare Worker/D1 habis. Coba lagi setelah reset pukul 07.00 WIB.",
+        "Cloudflare Worker/D1 quota reached. Retry after reset at 07:00 WIB."
+    )
 
     fun powerSection(lang: AppLanguage) = tr(lang, "Keamanan & Daya", "Security & Power")
     fun keepAliveLabel(lang: AppLanguage) = tr(lang, "Jaga Sesi Tetap Hidup (Keep-Alive)", "Keep Sessions Alive")

@@ -13,8 +13,8 @@ android {
         applicationId = "id.workspace.multiai"
         minSdk = 28
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.3.0-alpha"
+        versionCode = 5
+        versionName = "1.0.0"
     }
 
     buildTypes {
@@ -64,4 +64,5 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.okhttp)
+    implementation(libs.androidx.work.runtime.ktx)
 }

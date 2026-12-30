@@ -1,24 +1,18 @@
-# Multi-AI Workspace
+# Multi-AI Workspace (v1.0.0)
 
-Aplikasi Android (*clean-room*, 100% gratis & open source) untuk mengelola banyak akun AI agent secara terisolasi dari satu HP.
+Aplikasi Android (*clean-room*, 100% gratis & open source) untuk mengelola banyak akun AI agent secara terisolasi dari satu HP, lengkap dengan proxy per-slot, Broadcast mode bantu, Bank API Key terenkripsi, dan kolaborasi tim **Muse Talk** berbasis **Cloudflare Workers + D1**.
 
-## Fitur Fase 1 (Inti)
-- **4 Provider AI × 10 Slot:** Muse, Claude, Gemini, dan ChatGPT.
-- **Isolasi Proses & Data WebView:** Pool 6 proses terpisah (`:pool1`–`:pool6`) dengan `WebView.setDataDirectorySuffix` per slot agar sesi login tidak saling menimpa.
-- **Hardened WebView:** `MIXED_CONTENT_NEVER_ALLOW`, allowlist domain provider & OAuth resmi, validasi origin pada `addWebMessageListener`, konfirmasi eksplisit kamera/mikrofon.
-- **Upload & Download:** Dukungan `<input type="file">`, `DownloadManager`, serta unduhan `blob:`/`data:` ke folder Downloads via `MediaStore`.
-- **Floating Assist Pill:** Muat ulang, Mode Desktop/Mobile, kembali ke Dashboard tanpa mematikan sesi, dan Tutup & Bebas RAM.
-- **UI & Pengaturan:** 6 tema warna gratis, tampilan Grid/List, Bahasa Indonesia & Inggris, serta Keep-Alive foreground service opsional.
+## Fitur Lengkap (Fase 1–4)
+- **Fase 1 (Inti):** 4 Provider AI (**Muse**, **Claude**, **Gemini**, **ChatGPT**) × 10 slot, pool 6 proses terisolasi (`:pool1`–`:pool6`) + `WebView.setDataDirectorySuffix`, upload & unduh (`MediaStore` + `blob:`/`data:` + long-press gambar), Floating Assist Pill, 6 tema gratis, Bahasa ID/EN, Keep-Alive.
+- **Fase 2 (Jaringan):** Proxy per-slot & global (*fail-closed*, tanpa fallback IP asli), **Auto-Select Proxy per Negara** (uji paralel & pilih tercepat), Cek IP & status VPN, serta Auto-Update in-app dengan verifikasi wajib **SHA-256**.
+- **Fase 3 (Produktivitas):** Broadcast **Mode Bantu** + template + ulangi yang gagal, Monitor perkiraan pemakaian & log unduhan, serta **Bank API Key** terenkripsi **Android Keystore (`AES-256-GCM`)**.
+- **Fase 4 (Muse Talk — Cloudflare D1):** Tab **Talk** (Chat ruangan, `@mention`, Polling, Approval izin khusus admin, Stok Konten, status Tim), cache SQLite lokal, WorkManager sinkronisasi latar belakang, dan backend Worker yang ditingkatkan (`cloudflare-worker/`).
 
-## Tech Stack
-- Kotlin + Coroutines, Jetpack Compose (Material 3)
-- `androidx.webkit`, DataStore Preferences, `kotlinx.serialization`, OkHttp
-
-## Build APK
-- **GitHub Actions:** Push ke branch `main` untuk memicu workflow `.github/workflows/android-build.yml` dan mengunduh APK dari tab **Actions → Artifacts**.
-- **Lokal:** Buka folder ini di Android Studio atau jalankan `gradle assembleDebug` dengan JDK 17 & Android SDK (API 35).
+## Build APK & Deploy Backend
+- **APK:** Push ke `main` memicu GitHub Actions (`.github/workflows/android-build.yml`) menghasilkan Debug & Release APK di tab **Actions → Artifacts**.
+- **Cloudflare Worker + D1:** Lihat panduan di [cloudflare-worker/README.md](cloudflare-worker/README.md).
+- **Bridge Muse:** Gunakan `cloudflare-worker/client/bridge-cloudflare.mjs` (Node.js 18+ tanpa dependency eksternal).
 
 ## Dokumentasi
 - [PRD & UI/UX v1.1](docs/PRD%20dan%20UI%20UX%20Multi-AI%20Workspace%20v1.1%20(export).md)
-- [PRD](docs/PRD.md)
-- [UI/UX](docs/UI_UX.md)
+- [PRD](docs/PRD.md) · [UI/UX](docs/UI_UX.md)

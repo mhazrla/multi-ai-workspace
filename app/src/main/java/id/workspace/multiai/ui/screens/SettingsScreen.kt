@@ -26,7 +26,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import id.workspace.multiai.core.SecureVault
+import id.workspace.multiai.core.TalkClient
+import id.workspace.multiai.core.TalkServerConfig
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import id.workspace.multiai.BuildConfig
@@ -62,12 +68,16 @@ fun SettingsScreen(
     onDismissAvailableUpdate: () -> Unit,
     onToggleKeepAlive: (Boolean) -> Unit,
     onOpenBatteryOptimization: () -> Unit,
-    onOpenApiKeyVault: () -> Unit
+    onOpenApiKeyVault: () -> Unit,
+    onUpdateTalkConfig: (TalkServerConfig) -> Unit
 ) {
     val lang = settings.language
+    val scope = rememberCoroutineScope()
     var showGlobalProxyDialog by remember { mutableStateOf(false) }
     var showIpUrlDialog by remember { mutableStateOf(false) }
     var showManifestUrlDialog by remember { mutableStateOf(false) }
+    var showTalkConfigDialog by remember { mutableStateOf(false) }
+    var talkTestResult by remember { mutableStateOf<String?>(null) }
 
     Column(
         modifier = Modifier
@@ -168,6 +178,41 @@ fun SettingsScreen(
         }
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+        SectionHeader("Muse Talk (Cloudflare D1)")
+        ListItem(
+            headlineContent = { Text(Strings.tr(lang, "Konfigurasi Server Worker", "Worker Server Config")) },
+            supportingContent = {
+                Text(
+                    if (settings.talkConfig.workerUrl.isBlank()) Strings.tr(lang, "Belum diatur", "Not configured")
+                    else "${settings.talkConfig.workerUrl} (${settings.talkConfig.displayName})"
+                )
+            },
+            modifier = Modifier.clickable { showTalkConfigDialog = true }
+        )
+        ListItem(
+            headlineContent = { Text(Strings.talkTestConnection(lang)) },
+            supportingContent = {
+                Text(talkTestResult ?: Strings.tr(lang, "Ketuk untuk uji /health lalu /fingerprint", "Tap to test /health then /fingerprint"))
+            },
+            modifier = Modifier.clickable {
+                val cfg = settings.talkConfig
+                val tok = SecureVault.decrypt(cfg.encryptedToken)
+                if (cfg.workerUrl.isBlank() || tok.isBlank()) {
+                    talkTestResult = Strings.tr(lang, "URL dan token wajib diisi.", "URL and token are required.")
+                } else {
+                    talkTestResult = Strings.tr(lang, "Menguji...", "Testing...")
+                    scope.launch {
+                        val res = TalkClient.testConnection(cfg.workerUrl, tok)
+                        talkTestResult = res.fold(
+                            onSuccess = { fp -> "OK · actor=${fp.actor} (${fp.role}) · rev=${fp.rev}" },
+                            onFailure = { err -> "Gagal: ${err.message}" }
+                        )
+                    }
+                }
+            }
+        )
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
         SectionHeader(Strings.powerSection(lang))
         ListItem(
             headlineContent = { Text(Strings.keepAliveLabel(lang)) },
@@ -232,6 +277,7 @@ fun SettingsScreen(
             title = Strings.globalProxyLabel(lang),
             lang = lang,
             initialProxy = settings.globalProxy,
+            ipCheckUrl = settings.ipCheckUrl,
             showSlotModeSelector = false,
             onDismiss = { showGlobalProxyDialog = false },
             onSave = { _, cfg ->
@@ -288,6 +334,62 @@ fun SettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showManifestUrlDialog = false }) { Text(Strings.cancel(lang)) }
+            }
+        )
+    }
+
+    if (showTalkConfigDialog) {
+        var workerUrl by remember(settings.talkConfig.workerUrl) { mutableStateOf(settings.talkConfig.workerUrl) }
+        var displayName by remember(settings.talkConfig.displayName) { mutableStateOf(settings.talkConfig.displayName) }
+        var rawToken by remember(settings.talkConfig.encryptedToken) {
+            mutableStateOf(SecureVault.decrypt(settings.talkConfig.encryptedToken))
+        }
+        AlertDialog(
+            onDismissRequest = { showTalkConfigDialog = false },
+            title = { Text("Muse Talk (Cloudflare D1)") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = workerUrl,
+                        onValueChange = { workerUrl = it.trim() },
+                        label = { Text("Worker URL") },
+                        placeholder = { Text("https://muse-talk.akun.workers.dev") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = rawToken,
+                        onValueChange = { rawToken = it.trim() },
+                        label = { Text("Room / Member Token") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = displayName,
+                        onValueChange = { displayName = it },
+                        label = { Text(Strings.tr(lang, "Nama Tampil", "Display Name")) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val enc = if (rawToken.isNotBlank()) SecureVault.encrypt(rawToken) else ""
+                    onUpdateTalkConfig(
+                        TalkServerConfig(
+                            workerUrl = workerUrl.trim().trimEnd('/'),
+                            encryptedToken = enc,
+                            displayName = displayName.trim().ifBlank { "Owner" },
+                            role = settings.talkConfig.role
+                        )
+                    )
+                    showTalkConfigDialog = false
+                }) { Text(Strings.save(lang)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showTalkConfigDialog = false }) { Text(Strings.cancel(lang)) }
             }
         )
     }

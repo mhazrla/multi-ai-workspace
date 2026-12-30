@@ -288,6 +288,7 @@ fun AccountsScreen(
             title = "${Strings.slotProxyLabel(lang)} — ${target.name}",
             lang = lang,
             initialProxy = target.customProxy,
+            ipCheckUrl = settings.ipCheckUrl,
             showSlotModeSelector = true,
             initialSlotMode = target.proxyMode,
             onDismiss = { proxyTarget = null },

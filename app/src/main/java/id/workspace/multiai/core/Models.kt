@@ -126,6 +126,14 @@ data class BroadcastStepResult(
 )
 
 @Serializable
+data class TalkServerConfig(
+    val workerUrl: String = "",
+    val encryptedToken: String = "",
+    val displayName: String = "Owner",
+    val role: String = "admin"
+)
+
+@Serializable
 data class AppSettings(
     val onboardingCompleted: Boolean = false,
     val language: AppLanguage = AppLanguage.ID,
@@ -135,5 +143,6 @@ data class AppSettings(
     val selectedProviderId: String = AiProvider.MUSE.id,
     val globalProxy: ProxyConfig = ProxyConfig(),
     val ipCheckUrl: String = "",
-    val updateManifestUrl: String = "https://github.com/mhazrla/multi-ai-workspace/releases/latest/download/update.json"
+    val updateManifestUrl: String = "https://github.com/mhazrla/multi-ai-workspace/releases/latest/download/update.json",
+    val talkConfig: TalkServerConfig = TalkServerConfig()
 )

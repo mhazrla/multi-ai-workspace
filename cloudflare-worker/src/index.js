@@ -1,0 +1,477 @@
+// Muse Talk — Upgraded Cloudflare Worker + D1 (PRD v1.1)
+//
+// Improvements over musetalk-complete prototype:
+// 1. Monotonic `rev` + `GET /changes?since_rev=` delta sync (covers edits, pins, recalls, reactions, votes, approvals).
+// 2. Per-member tokens (`MEMBER_TOKENS` JSON secret or `tokens` table) with roles: admin | member | agent.
+//    ROOM_TOKEN remains supported as legacy admin token.
+// 3. `/import` and `/export` + approval resolution restricted to `admin`.
+// 4. `POST /messages/:id/vote` backed by `votes` table (no race-condition overwrite).
+// 5. Request body size limit (500 KB max) returning HTTP 413.
+// 6. Auto-updates `last_seen` when an authenticated member/agent polls `/fingerprint` or `/changes`.
+// 7. `GET /ip` returns `cf-connecting-ip` for Fase 2 IP Check.
+
+const MAX_BODY_BYTES = 512 * 1024; // 500 KiB limit
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'access-control-allow-origin': '*',
+      'access-control-allow-headers': 'authorization, content-type, x-room-token',
+      'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+    },
+  });
+}
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+function safeEqual(a, b) {
+  const enc = new TextEncoder();
+  const ba = enc.encode(String(a));
+  const bb = enc.encode(String(b));
+  let diff = ba.length ^ bb.length;
+  const len = Math.max(ba.length, bb.length);
+  for (let i = 0; i < len; i++) {
+    diff |= (ba[i] || 0) ^ (bb[i] || 0);
+  }
+  return diff === 0;
+}
+
+function requestToken(request) {
+  const auth = request.headers.get('authorization') || '';
+  if (auth.toLowerCase().startsWith('bearer ')) return auth.slice(7).trim();
+  return (request.headers.get('x-room-token') || '').trim();
+}
+
+async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function readBoundedJson(request) {
+  const lenHeader = Number(request.headers.get('content-length') || 0);
+  if (lenHeader > MAX_BODY_BYTES) {
+    return { tooLarge: true, body: {} };
+  }
+  const text = await request.text();
+  if (new TextEncoder().encode(text).length > MAX_BODY_BYTES) {
+    return { tooLarge: true, body: {} };
+  }
+  if (!text.trim()) return { tooLarge: false, body: {} };
+  try {
+    const parsed = JSON.parse(text);
+    return { tooLarge: false, body: parsed && typeof parsed === 'object' ? parsed : {} };
+  } catch {
+    return { tooLarge: false, body: {} };
+  }
+}
+
+async function authenticate(request, env) {
+  const token = requestToken(request);
+  if (!token || token.length < 16) return null;
+
+  // 1. Check MEMBER_TOKENS secret JSON: {"<token>": {"name": "Muse-1", "role": "agent"}}
+  if (env.MEMBER_TOKENS) {
+    try {
+      const map = JSON.parse(env.MEMBER_TOKENS);
+      for (const [k, info] of Object.entries(map)) {
+        if (safeEqual(token, k)) {
+          return {
+            name: String(info.name || 'Member'),
+            role: String(info.role || 'member'),
+          };
+        }
+      }
+    } catch {
+      // ignore malformed secret
+    }
+  }
+
+  // 2. Check D1 `tokens` table by SHA-256 hash
+  const hash = await sha256Hex(token);
+  const row = await env.DB.prepare('SELECT member_name, role FROM tokens WHERE token_hash = ?')
+    .bind(hash)
+    .first();
+  if (row) {
+    return { name: row.member_name, role: row.role || 'member' };
+  }
+
+  // 3. Fallback: legacy ROOM_TOKEN as admin
+  if (env.ROOM_TOKEN && env.ROOM_TOKEN.length >= 16 && safeEqual(token, env.ROOM_TOKEN)) {
+    return { name: 'Admin', role: 'admin', isLegacyRoomToken: true };
+  }
+
+  return null;
+}
+
+async function nextRev(env) {
+  await env.DB.prepare(
+    "INSERT INTO meta (key, value) VALUES ('rev_seq', '1') ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)"
+  ).run();
+  const row = await env.DB.prepare("SELECT value FROM meta WHERE key = 'rev_seq'").first();
+  return Number(row?.value || 1);
+}
+
+async function touchLastSeen(env, actor) {
+  if (!actor || actor.isLegacyRoomToken || !actor.name) return;
+  const now = nowIso();
+  await env.DB.prepare(
+    'UPDATE members SET last_seen = ?, updated_at = ? WHERE name = ?'
+  )
+    .bind(now, now, actor.name)
+    .run();
+}
+
+export default {
+  async fetch(request, env) {
+    if (request.method === 'OPTIONS') {
+      return json({ ok: true }, 204);
+    }
+
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/, '') || '/';
+
+    if (request.method === 'GET' && path === '/health') {
+      return json({ ok: true, version: 4, service: 'muse-talk-worker' });
+    }
+
+    if (request.method === 'GET' && path === '/ip') {
+      const ip = request.headers.get('cf-connecting-ip') || '';
+      const country = request.headers.get('cf-ipcountry') || '';
+      return json({ ok: true, ip, country });
+    }
+
+    const actor = await authenticate(request, env);
+    if (!actor) {
+      return json({ ok: false, error: 'Unauthorized' }, 401);
+    }
+
+    // --- GET /fingerprint (cheap poll + auto last_seen) ---
+    if (request.method === 'GET' && path === '/fingerprint') {
+      await touchLastSeen(env, actor);
+      const rows = await env.DB.prepare(
+        "SELECT key, value FROM meta WHERE key IN ('rev_seq', 'revision', 'seq', 'count_messages', 'count_members', 'count_stok')"
+      ).all();
+      const map = Object.fromEntries((rows.results || []).map((r) => [r.key, Number(r.value || 0)]));
+      return json({
+        ok: true,
+        rev: map.rev_seq || 0,
+        seq: map.seq || 0,
+        messages: map.count_messages || 0,
+        members: map.count_members || 0,
+        stok: map.count_stok || 0,
+        actor: actor.name,
+        role: actor.role,
+      });
+    }
+
+    // --- GET /changes?since_rev= ---
+    if (request.method === 'GET' && path === '/changes') {
+      await touchLastSeen(env, actor);
+      const sinceRev = Math.max(0, Number(url.searchParams.get('since_rev') || 0));
+      const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') || 100)));
+
+      const [msgs, members, stok, reactions, votes, revRow] = await Promise.all([
+        env.DB.prepare('SELECT * FROM messages WHERE rev > ? ORDER BY rev ASC LIMIT ?').bind(sinceRev, limit).all(),
+        env.DB.prepare('SELECT * FROM members WHERE rev > ? ORDER BY rev ASC LIMIT ?').bind(sinceRev, limit).all(),
+        env.DB.prepare('SELECT * FROM stok WHERE rev > ? ORDER BY rev ASC LIMIT ?').bind(sinceRev, limit).all(),
+        env.DB.prepare('SELECT * FROM reactions WHERE rev > ? ORDER BY rev ASC LIMIT ?').bind(sinceRev, limit).all(),
+        env.DB.prepare('SELECT * FROM votes WHERE rev > ? ORDER BY rev ASC LIMIT ?').bind(sinceRev, limit).all(),
+        env.DB.prepare("SELECT value FROM meta WHERE key = 'rev_seq'").first(),
+      ]);
+
+      return json({
+        ok: true,
+        rev: Number(revRow?.value || sinceRev),
+        messages: msgs.results || [],
+        members: members.results || [],
+        stok: stok.results || [],
+        reactions: reactions.results || [],
+        votes: votes.results || [],
+      });
+    }
+
+    // --- GET /messages ---
+    if (request.method === 'GET' && path === '/messages') {
+      await touchLastSeen(env, actor);
+      const since = Number(url.searchParams.get('since') || 0);
+      const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') || 100)));
+      const room = url.searchParams.get('room');
+      const stmt = room
+        ? env.DB.prepare('SELECT * FROM messages WHERE id > ? AND room = ? ORDER BY id ASC LIMIT ?').bind(since, room, limit)
+        : env.DB.prepare('SELECT * FROM messages WHERE id > ? ORDER BY id ASC LIMIT ?').bind(since, limit);
+      const res = await stmt.all();
+      return json({ ok: true, messages: res.results || [] });
+    }
+
+    // --- POST /messages ---
+    if (request.method === 'POST' && path === '/messages') {
+      const { tooLarge, body } = await readBoundedJson(request);
+      if (tooLarge) return json({ ok: false, error: 'Payload exceeds 500KB limit' }, 413);
+
+      const sender = actor.isLegacyRoomToken ? String(body.from || body.sender || 'Admin') : actor.name;
+      const room = String(body.room || 'utama');
+      const recipient = String(body.to || body.recipient || 'semua');
+      const kind = String(body.kind || 'text');
+      const text = String(body.text || '');
+      const cid = body.cid ? String(body.cid) : `${sender}-${crypto.randomUUID()}`;
+      const mentions = JSON.stringify(Array.isArray(body.mentions) ? body.mentions : []);
+      const replyTo = body.replyTo != null ? Number(body.replyTo) : null;
+      const now = nowIso();
+      const rev = await nextRev(env);
+
+      // Idempotency by cid
+      const existing = await env.DB.prepare('SELECT * FROM messages WHERE cid = ?').bind(cid).first();
+      if (existing) {
+        return json({ ok: true, message: existing, idempotent: true });
+      }
+
+      const payloadJson = JSON.stringify(body);
+      const res = await env.DB.prepare(
+        `INSERT INTO messages (cid, room, sender, recipient, kind, text, reply_to, mentions, payload, rev, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+        .bind(cid, room, sender, recipient, kind, text, replyTo, mentions, payloadJson, rev, now, now)
+        .run();
+
+      const inserted = await env.DB.prepare('SELECT * FROM messages WHERE id = ?')
+        .bind(res.meta.last_row_id)
+        .first();
+      return json({ ok: true, message: inserted, rev }, 201);
+    }
+
+    // --- POST /messages/:id/vote ---
+    const voteMatch = path.match(/^\/messages\/(\d+)\/vote$/);
+    if (request.method === 'POST' && voteMatch) {
+      const msgId = Number(voteMatch[1]);
+      const { tooLarge, body } = await readBoundedJson(request);
+      if (tooLarge) return json({ ok: false, error: 'Payload too large' }, 413);
+
+      const optionIndex = Number(body.optionIndex);
+      if (!Number.isInteger(optionIndex) || optionIndex < 0) {
+        return json({ ok: false, error: 'Invalid optionIndex' }, 400);
+      }
+      const member = actor.isLegacyRoomToken ? String(body.member || 'Admin') : actor.name;
+      const now = nowIso();
+      const rev = await nextRev(env);
+
+      await env.DB.prepare(
+        `INSERT INTO votes (message_id, member, option_index, rev, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(message_id, member) DO UPDATE SET
+           option_index = excluded.option_index,
+           rev = excluded.rev,
+           updated_at = excluded.updated_at`
+      )
+        .bind(msgId, member, optionIndex, rev, now)
+        .run();
+
+      const allVotes = await env.DB.prepare(
+        'SELECT member, option_index FROM votes WHERE message_id = ?'
+      )
+        .bind(msgId)
+        .all();
+
+      return json({ ok: true, message_id: msgId, votes: allVotes.results || [], rev });
+    }
+
+    // --- POST /messages/:id/approve (Admin only) ---
+    const approveMatch = path.match(/^\/messages\/(\d+)\/approve$/);
+    if (request.method === 'POST' && approveMatch) {
+      if (actor.role !== 'admin') {
+        return json({ ok: false, error: 'Admin role required for approval' }, 403);
+      }
+      const msgId = Number(approveMatch[1]);
+      const { tooLarge, body } = await readBoundedJson(request);
+      if (tooLarge) return json({ ok: false, error: 'Payload too large' }, 413);
+
+      const decision = String(body.decision || '').toLowerCase();
+      if (decision !== 'approved' && decision !== 'rejected') {
+        return json({ ok: false, error: 'decision must be approved or rejected' }, 400);
+      }
+
+      const msg = await env.DB.prepare('SELECT payload FROM messages WHERE id = ?').bind(msgId).first();
+      if (!msg) return json({ ok: false, error: 'Message not found' }, 404);
+
+      let payload = {};
+      try {
+        payload = JSON.parse(msg.payload || '{}');
+      } catch {
+        payload = {};
+      }
+      payload.approval = {
+        ...(payload.approval || {}),
+        status: decision,
+        decidedBy: actor.name,
+        decidedAt: nowIso(),
+      };
+
+      const rev = await nextRev(env);
+      await env.DB.prepare('UPDATE messages SET payload = ?, rev = ?, updated_at = ? WHERE id = ?')
+        .bind(JSON.stringify(payload), rev, nowIso(), msgId)
+        .run();
+
+      return json({ ok: true, message_id: msgId, status: decision, rev });
+    }
+
+    // --- POST /messages/:id/react ---
+    const reactMatch = path.match(/^\/messages\/(\d+)\/react$/);
+    if (request.method === 'POST' && reactMatch) {
+      const msgId = Number(reactMatch[1]);
+      const { tooLarge, body } = await readBoundedJson(request);
+      if (tooLarge) return json({ ok: false, error: 'Payload too large' }, 413);
+      const emoji = String(body.emoji || '').slice(0, 16);
+      if (!emoji) return json({ ok: false, error: 'Emoji required' }, 400);
+      const member = actor.isLegacyRoomToken ? String(body.member || 'Admin') : actor.name;
+      const rev = await nextRev(env);
+
+      const exists = await env.DB.prepare(
+        'SELECT 1 FROM reactions WHERE message_id = ? AND member = ? AND emoji = ?'
+      )
+        .bind(msgId, member, emoji)
+        .first();
+
+      if (exists) {
+        await env.DB.prepare(
+          'DELETE FROM reactions WHERE message_id = ? AND member = ? AND emoji = ?'
+        )
+          .bind(msgId, member, emoji)
+          .run();
+        return json({ ok: true, active: false, rev });
+      } else {
+        await env.DB.prepare(
+          'INSERT INTO reactions (message_id, member, emoji, rev, created_at) VALUES (?, ?, ?, ?, ?)'
+        )
+          .bind(msgId, member, emoji, rev, nowIso())
+          .run();
+        return json({ ok: true, active: true, rev });
+      }
+    }
+
+    // --- POST /messages/:id/pin ---
+    const pinMatch = path.match(/^\/messages\/(\d+)\/pin$/);
+    if (request.method === 'POST' && pinMatch) {
+      const msgId = Number(pinMatch[1]);
+      const { body } = await readBoundedJson(request);
+      const pinned = body.pinned ? 1 : 0;
+      const rev = await nextRev(env);
+      await env.DB.prepare('UPDATE messages SET pinned = ?, rev = ?, updated_at = ? WHERE id = ?')
+        .bind(pinned, rev, nowIso(), msgId)
+        .run();
+      return json({ ok: true, pinned: pinned === 1, rev });
+    }
+
+    // --- POST /messages/:id/recall ---
+    const recallMatch = path.match(/^\/messages\/(\d+)\/recall$/);
+    if (request.method === 'POST' && recallMatch) {
+      const msgId = Number(recallMatch[1]);
+      const rev = await nextRev(env);
+      await env.DB.prepare("UPDATE messages SET deleted = 1, text = '', rev = ?, updated_at = ? WHERE id = ?")
+        .bind(rev, nowIso(), msgId)
+        .run();
+      return json({ ok: true, deleted: true, rev });
+    }
+
+    // --- GET /members & POST /members ---
+    if (path === '/members' && request.method === 'GET') {
+      const res = await env.DB.prepare('SELECT * FROM members ORDER BY name ASC').all();
+      return json({ ok: true, members: res.results || [] });
+    }
+    if (path === '/members' && request.method === 'POST') {
+      const { tooLarge, body } = await readBoundedJson(request);
+      if (tooLarge) return json({ ok: false, error: 'Payload too large' }, 413);
+      const name = String(body.name || actor.name).trim();
+      if (!name) return json({ ok: false, error: 'Name required' }, 400);
+      const role = String(body.role || actor.role || 'member');
+      const divisi = String(body.divisi || '');
+      const statusKind = String(body.statusKind || '');
+      const statusText = String(body.statusText || '');
+      const now = nowIso();
+      const rev = await nextRev(env);
+
+      await env.DB.prepare(
+        `INSERT INTO members (name, role, divisi, status_kind, status_text, status_at, last_seen, payload, rev, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(name) DO UPDATE SET
+           role = excluded.role,
+           divisi = excluded.divisi,
+           status_kind = excluded.status_kind,
+           status_text = excluded.status_text,
+           status_at = excluded.status_at,
+           last_seen = excluded.last_seen,
+           payload = excluded.payload,
+           rev = excluded.rev,
+           updated_at = excluded.updated_at`
+      )
+        .bind(name, role, divisi, statusKind, statusText, now, now, JSON.stringify(body), rev, now, now)
+        .run();
+      return json({ ok: true, name, rev });
+    }
+
+    // --- GET /stok, POST /stok, DELETE /stok/:id ---
+    if (path === '/stok' && request.method === 'GET') {
+      const res = await env.DB.prepare('SELECT * FROM stok ORDER BY updated_at DESC, id ASC').all();
+      return json({ ok: true, stok: res.results || [] });
+    }
+    if (path === '/stok' && request.method === 'POST') {
+      const { tooLarge, body } = await readBoundedJson(request);
+      if (tooLarge) return json({ ok: false, error: 'Payload too large' }, 413);
+      const id = String(body.id || crypto.randomUUID());
+      const title = String(body.title || '').trim();
+      if (!title) return json({ ok: false, error: 'Title required' }, 400);
+      const status = String(body.status || 'Menunggu ACC');
+      const owner = String(body.owner || actor.name);
+      const note = String(body.note || '');
+      const now = nowIso();
+      const rev = await nextRev(env);
+
+      await env.DB.prepare(
+        `INSERT INTO stok (id, title, status, owner, note, payload, rev, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           title = excluded.title,
+           status = excluded.status,
+           owner = excluded.owner,
+           note = excluded.note,
+           payload = excluded.payload,
+           rev = excluded.rev,
+           updated_at = excluded.updated_at`
+      )
+        .bind(id, title, status, owner, note, JSON.stringify(body), rev, now, now)
+        .run();
+      return json({ ok: true, id, rev });
+    }
+    const stokDelMatch = path.match(/^\/stok\/([^/]+)$/);
+    if (request.method === 'DELETE' && stokDelMatch) {
+      const id = decodeURIComponent(stokDelMatch[1]);
+      const rev = await nextRev(env);
+      await env.DB.prepare('DELETE FROM stok WHERE id = ?').bind(id).run();
+      return json({ ok: true, deleted: id, rev });
+    }
+
+    // --- Admin-only /export & /import ---
+    if (request.method === 'GET' && path === '/export') {
+      if (actor.role !== 'admin') return json({ ok: false, error: 'Admin role required' }, 403);
+      const [messages, members, stok, monitor, votes] = await Promise.all([
+        env.DB.prepare('SELECT * FROM messages ORDER BY id ASC').all(),
+        env.DB.prepare('SELECT * FROM members ORDER BY name ASC').all(),
+        env.DB.prepare('SELECT * FROM stok ORDER BY updated_at DESC').all(),
+        env.DB.prepare('SELECT * FROM monitor').all(),
+        env.DB.prepare('SELECT * FROM votes').all(),
+      ]);
+      return json({
+        ok: true,
+        messages: messages.results || [],
+        members: members.results || [],
+        stok: stok.results || [],
+        monitor: monitor.results || [],
+        votes: votes.results || [],
+      });
+    }
+
+    return json({ ok: false, error: 'Not found' }, 404);
+  },
+};

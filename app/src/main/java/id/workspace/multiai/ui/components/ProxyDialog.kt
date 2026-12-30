@@ -2,6 +2,8 @@ package id.workspace.multiai.ui.components
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -11,7 +13,10 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -20,29 +25,40 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import id.workspace.multiai.core.AppLanguage
 import id.workspace.multiai.core.ProxyConfig
+import id.workspace.multiai.core.ProxyFetcher
 import id.workspace.multiai.core.ProxyProtocol
 import id.workspace.multiai.core.SecureVault
 import id.workspace.multiai.core.SlotProxyMode
 import id.workspace.multiai.core.Strings
+import id.workspace.multiai.ui.theme.LocalWorkspacePalette
+import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ProxyConfigDialog(
     title: String,
     lang: AppLanguage,
     initialProxy: ProxyConfig,
+    ipCheckUrl: String = "",
     showSlotModeSelector: Boolean = false,
     initialSlotMode: SlotProxyMode = SlotProxyMode.INHERIT_GLOBAL,
     onDismiss: () -> Unit,
     onSave: (SlotProxyMode, ProxyConfig) -> Unit
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val palette = LocalWorkspacePalette.current
+
     var slotMode by remember { mutableStateOf(initialSlotMode) }
     var enabled by remember { mutableStateOf(initialProxy.enabled) }
     var protocol by remember { mutableStateOf(initialProxy.protocol) }
@@ -58,6 +74,10 @@ fun ProxyConfigDialog(
             }
         )
     }
+
+    var selectedCountry by remember { mutableStateOf("SG") }
+    var isFetchingProxy by remember { mutableStateOf(false) }
+    var autoStatus by remember { mutableStateOf<String?>(null) }
 
     val showFields = if (showSlotModeSelector) slotMode == SlotProxyMode.CUSTOM else enabled
 
@@ -150,6 +170,72 @@ fun ProxyConfigDialog(
                             text = Strings.socksAuthNote(lang),
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                    Text(
+                        text = Strings.tr(lang, "Auto-Select Proxy Publik", "Auto-Select Public Proxy"),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = Strings.tr(
+                            lang,
+                            "Cocok untuk uji coba/cadangan. Proxy publik cepat mati dan kadang kena CAPTCHA.",
+                            "Best for testing/fallback. Public proxies may drop or trigger CAPTCHAs."
+                        ),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        ProxyFetcher.SUPPORTED_COUNTRIES.forEach { cc ->
+                            FilterChip(
+                                selected = selectedCountry == cc,
+                                onClick = { selectedCountry = cc },
+                                label = { Text(cc) }
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                isFetchingProxy = true
+                                autoStatus = Strings.tr(lang, "Menguji proxy...", "Testing proxies...")
+                                val res = ProxyFetcher.fetchAndSelectFastest(
+                                    context = context,
+                                    countryCode = selectedCountry,
+                                    protocol = protocol,
+                                    customIpCheckUrl = ipCheckUrl
+                                )
+                                isFetchingProxy = false
+                                if (res.success && res.proxy != null) {
+                                    host = res.proxy.host
+                                    portText = res.proxy.port.toString()
+                                    username = ""
+                                    password = ""
+                                    autoStatus = "OK: ${res.proxy.host}:${res.proxy.port} (IP ${res.exitIp}, ${res.latencyMs}ms)"
+                                } else {
+                                    autoStatus = res.errorMessage
+                                }
+                            }
+                        },
+                        enabled = !isFetchingProxy,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(Strings.tr(lang, "Cari & Pilih Tercepat", "Find & Select Fastest"))
+                    }
+                    if (isFetchingProxy) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                    autoStatus?.let { statusText ->
+                        Text(
+                            text = statusText,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (statusText.startsWith("OK:")) palette.statusOk else palette.statusError
                         )
                     }
                 }
