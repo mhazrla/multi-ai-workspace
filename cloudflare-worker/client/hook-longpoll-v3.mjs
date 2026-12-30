@@ -12,6 +12,7 @@
 //   MUSE_TALK_LONGPOLL_SECS  durasi tunggu detik (default 240)
 //   MUSE_TALK_OWNER_NAMES  daftar pengirim Owner/Admin (default Owner,Admin)
 //   MUSE_TALK_DIVISI       tag/divisi opsional dipisah koma (mis. Konten,Teknis)
+//   MUSE_TALK_INFLIGHT_SECS  TTL dedupe per message.id dalam detik (default 120)
 
 import { readFileSync, writeFileSync } from 'node:fs';
 
@@ -21,6 +22,7 @@ const name = String(process.env.MUSE_TALK_CF_NAME || 'Muse-1').trim();
 const room = String(process.env.MUSE_TALK_ROOM || 'utama').trim();
 const statePath = process.env.MUSE_TALK_REV_STATE || 'rev-state.json';
 const waitSecs = Math.max(10, Number(process.env.MUSE_TALK_LONGPOLL_SECS || 240));
+const inFlightMs = Math.max(15, Number(process.env.MUSE_TALK_INFLIGHT_SECS || 120)) * 1000;
 
 if (!base || token.length < 16) process.exit(0);
 
@@ -41,14 +43,39 @@ for (const part of String(process.env.MUSE_TALK_DIVISI || '').split(',')) {
 }
 
 let lastRev = 0;
+let inFlight = {};
 try {
-  lastRev = Number(JSON.parse(readFileSync(statePath, 'utf8')).rev || 0);
+  const parsed = JSON.parse(readFileSync(statePath, 'utf8'));
+  lastRev = Number(parsed?.rev || 0);
+  if (parsed?.inFlight && typeof parsed.inFlight === 'object') {
+    inFlight = parsed.inFlight;
+  }
 } catch {}
 
-function saveRev(rev) {
+function pruneInFlight() {
+  const now = Date.now();
+  for (const [k, exp] of Object.entries(inFlight)) {
+    if (Number(exp) <= now) delete inFlight[k];
+  }
+}
+
+function saveRev(rev = lastRev) {
+  pruneInFlight();
   try {
-    writeFileSync(statePath, JSON.stringify({ rev }));
+    writeFileSync(statePath, JSON.stringify({ rev, inFlight }));
   } catch {}
+}
+
+function isInFlight(msg) {
+  if (!msg || msg.id == null) return false;
+  return Number(inFlight[String(msg.id)] || 0) > Date.now();
+}
+
+function markInFlight(msgs) {
+  const exp = Date.now() + inFlightMs;
+  for (const m of msgs) {
+    if (m && m.id != null) inFlight[String(m.id)] = exp;
+  }
 }
 
 async function api(method, path, body) {
@@ -124,8 +151,10 @@ try {
       lastRev = nextRev;
       saveRev(lastRev);
     }
-    const hits = (delta.messages || []).filter(isRelevant);
+    const hits = (delta.messages || []).filter((m) => isRelevant(m) && !isInFlight(m));
     if (hits.length > 0) {
+      markInFlight(hits);
+      saveRev(lastRev);
       console.log(JSON.stringify({ rev: lastRev, room, messages: hits.map(compactMsg) }));
       process.exit(10);
     }
@@ -183,7 +212,9 @@ ws.onmessage = (ev) => {
       lastRev = msgRev;
       saveRev(lastRev);
     }
-    if (isRelevant(event.message)) {
+    if (isRelevant(event.message) && !isInFlight(event.message)) {
+      markInFlight([event.message]);
+      saveRev(lastRev);
       finish(10, { rev: lastRev, room, messages: [compactMsg(event.message)] });
     }
   }
