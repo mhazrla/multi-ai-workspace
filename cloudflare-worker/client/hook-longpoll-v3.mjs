@@ -201,10 +201,12 @@ try {
 const wsUrl = `${base.replace(/^http/, 'ws')}/ws?room=${encodeURIComponent(room)}&ticket=${encodeURIComponent(ticket)}`;
 const ws = new WebSocket(wsUrl);
 let done = false;
+let lastPong = Date.now();
 
 function finish(code, payload) {
   if (done) return;
   done = true;
+  clearTimeout(connectTimer);
   clearTimeout(timer);
   clearInterval(ping);
   if (code === 10 && payload) {
@@ -216,14 +218,25 @@ function finish(code, payload) {
   process.exit(code);
 }
 
+const connectTimer = setTimeout(() => finish(0), 10_000);
 const timer = setTimeout(() => finish(0), waitSecs * 1000);
 const ping = setInterval(() => {
+  if (Date.now() - lastPong > 35_000) {
+    finish(0);
+    return;
+  }
   try {
     ws.send('ping');
   } catch {}
-}, 30_000);
+}, 15_000);
+
+ws.onopen = () => {
+  clearTimeout(connectTimer);
+  lastPong = Date.now();
+};
 
 ws.onmessage = (ev) => {
+  lastPong = Date.now();
   const raw = String(ev.data || '');
   if (raw === 'pong') return;
   let event;
