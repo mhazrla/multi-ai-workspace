@@ -14,8 +14,24 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import id.workspace.multiai.MainActivity
 import id.workspace.multiai.R
+import id.workspace.multiai.core.QuotaExceededException
+import id.workspace.multiai.core.SecureVault
+import id.workspace.multiai.core.TalkClient
+import id.workspace.multiai.core.TalkLocalDb
+import id.workspace.multiai.core.WorkspaceStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 class KeepAliveService : Service() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var pollJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -33,7 +49,53 @@ class KeepAliveService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notif)
         }
+        startTalkPollingIfNeeded()
         return START_STICKY
+    }
+
+    override fun onDestroy() {
+        pollJob?.cancel()
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun startTalkPollingIfNeeded() {
+        if (pollJob?.isActive == true) return
+        pollJob = serviceScope.launch {
+            val db = TalkLocalDb(applicationContext)
+            while (isActive) {
+                runCatching {
+                    val settings = WorkspaceStore.getSettings(applicationContext)
+                    val cfg = settings.talkConfig
+                    if (cfg.workerUrl.isNotBlank() && cfg.encryptedToken.isNotBlank()) {
+                        val token = SecureVault.decrypt(cfg.encryptedToken)
+                        if (token.isNotBlank()) {
+                            val lastRev = db.getLastRev()
+                            val fp = TalkClient.fingerprint(cfg.workerUrl, token).getOrNull()
+                            if (fp != null && fp.rev > lastRev) {
+                                val chRes = TalkClient.fetchChanges(cfg.workerUrl, token, lastRev)
+                                chRes.onSuccess { changes ->
+                                    db.applyChanges(changes)
+                                    val incoming = changes.messages.filter {
+                                        !it.sender.equals(cfg.displayName, ignoreCase = true) && it.deleted == 0
+                                    }
+                                    if (incoming.isNotEmpty()) {
+                                        TalkSyncWorker.postNotification(
+                                            applicationContext,
+                                            incoming.last().sender,
+                                            incoming.last().text
+                                        )
+                                    }
+                                }.onFailure { err ->
+                                    if (err is QuotaExceededException) return@launch
+                                }
+                            }
+                        }
+                    }
+                }
+                delay(20_000L)
+            }
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

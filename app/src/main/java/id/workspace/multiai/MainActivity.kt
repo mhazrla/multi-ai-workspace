@@ -95,11 +95,27 @@ private data class RuntimeSnapshot(
 
 class MainActivity : ComponentActivity() {
 
+    private var shouldStartKeepAliveOnGrant = false
+
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) {
+        if (granted && shouldStartKeepAliveOnGrant) {
             KeepAliveService.start(this)
+        }
+        shouldStartKeepAliveOnGrant = false
+    }
+
+    private fun requestNotificationPermissionIfNeeded(startKeepAliveOnGrant: Boolean = false) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                shouldStartKeepAliveOnGrant = startKeepAliveOnGrant
+                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
         }
     }
 
@@ -189,6 +205,12 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     delay(if (broadcastQueue?.running == true) 1000L else 2500L)
+                }
+            }
+
+            LaunchedEffect(settings.talkConfig.workerUrl) {
+                if (settings.talkConfig.workerUrl.isNotBlank()) {
+                    requestNotificationPermissionIfNeeded(startKeepAliveOnGrant = false)
                 }
             }
 
@@ -652,14 +674,8 @@ class MainActivity : ComponentActivity() {
                                                 it.copy(keepAliveEnabled = enabled)
                                             }
                                         }
-                                        if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                            if (ContextCompat.checkSelfPermission(
-                                                    this@MainActivity,
-                                                    Manifest.permission.POST_NOTIFICATIONS
-                                                ) != PackageManager.PERMISSION_GRANTED
-                                            ) {
-                                                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                            }
+                                        if (enabled) {
+                                            requestNotificationPermissionIfNeeded(startKeepAliveOnGrant = true)
                                         }
                                     },
                                     onOpenBatteryOptimization = {
@@ -682,6 +698,7 @@ class MainActivity : ComponentActivity() {
                                                 it.copy(talkConfig = finalCfg)
                                             }
                                             if (finalCfg.workerUrl.isNotBlank() && tok.isNotBlank()) {
+                                                requestNotificationPermissionIfNeeded(startKeepAliveOnGrant = false)
                                                 TalkSyncWorker.schedule(this@MainActivity)
                                             } else {
                                                 TalkSyncWorker.cancel(this@MainActivity)
