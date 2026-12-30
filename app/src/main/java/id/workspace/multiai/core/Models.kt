@@ -91,6 +91,41 @@ data class DownloadEntry(
 )
 
 @Serializable
+data class ApiKeyItem(
+    val id: String,
+    val label: String,
+    val providerTag: String,
+    val encryptedKey: String,
+    val note: String = "",
+    val updatedAt: Long = 0L
+)
+
+@Serializable
+data class BroadcastTemplate(
+    val id: String,
+    val title: String,
+    val body: String
+)
+
+@Serializable
+data class SlotUsageEstimate(
+    val slotId: String,
+    val plan: String = "",
+    val usageSummary: String = "",
+    val resetHint: String = "",
+    val updatedAt: Long = 0L
+)
+
+@Serializable
+data class BroadcastStepResult(
+    val jobId: String,
+    val slotId: String,
+    val status: String, // "OK", "FAIL", "CANCEL"
+    val note: String = "",
+    val timestamp: Long = 0L
+)
+
+@Serializable
 data class AppSettings(
     val onboardingCompleted: Boolean = false,
     val language: AppLanguage = AppLanguage.ID,

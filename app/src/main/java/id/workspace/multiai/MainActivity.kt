@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Column
@@ -36,6 +37,7 @@ import androidx.core.content.ContextCompat
 import id.workspace.multiai.core.AiProvider
 import id.workspace.multiai.core.AppSettings
 import id.workspace.multiai.core.AppUpdater
+import id.workspace.multiai.core.BroadcastTemplate
 import id.workspace.multiai.core.DownloadEntry
 import id.workspace.multiai.core.IpCheckResult
 import id.workspace.multiai.core.LayoutMode
@@ -43,6 +45,7 @@ import id.workspace.multiai.core.NetworkUtils
 import id.workspace.multiai.core.PoolLease
 import id.workspace.multiai.core.PoolManager
 import id.workspace.multiai.core.SecureVault
+import id.workspace.multiai.core.SlotUsageEstimate
 import id.workspace.multiai.core.Strings
 import id.workspace.multiai.core.UpdateManifest
 import id.workspace.multiai.core.WebViewCompatCheck
@@ -50,6 +53,9 @@ import id.workspace.multiai.core.WorkspaceStore
 import id.workspace.multiai.service.KeepAliveService
 import id.workspace.multiai.ui.components.AppIcons
 import id.workspace.multiai.ui.screens.AccountsScreen
+import id.workspace.multiai.ui.screens.ApiKeyVaultScreen
+import id.workspace.multiai.ui.screens.BroadcastQueueState
+import id.workspace.multiai.ui.screens.BroadcastScreen
 import id.workspace.multiai.ui.screens.MonitorScreen
 import id.workspace.multiai.ui.screens.OnboardingScreen
 import id.workspace.multiai.ui.screens.SessionsScreen
@@ -58,6 +64,9 @@ import id.workspace.multiai.ui.theme.LocalWorkspacePalette
 import id.workspace.multiai.ui.theme.WorkspaceTheme
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.UUID
+
+private enum class SubScreen { NONE, BROADCAST, API_VAULT }
 
 class MainActivity : ComponentActivity() {
 
@@ -79,15 +88,22 @@ class MainActivity : ComponentActivity() {
                 .collectAsState(initial = AppSettings())
             val slots by WorkspaceStore.slotsFlow(this)
                 .collectAsState(initial = emptyList())
+            val apiKeys by WorkspaceStore.apiKeysFlow(this)
+                .collectAsState(initial = emptyList())
+            val templates by WorkspaceStore.templatesFlow(this)
+                .collectAsState(initial = emptyList())
 
             var liveLeases by remember { mutableStateOf<List<PoolLease>>(emptyList()) }
             var downloads by remember { mutableStateOf<List<DownloadEntry>>(emptyList()) }
+            var usages by remember { mutableStateOf<Map<String, SlotUsageEstimate>>(emptyMap()) }
             var currentTab by remember { mutableIntStateOf(0) }
+            var subScreen by remember { mutableStateOf(SubScreen.NONE) }
 
             var ipCheckResult by remember { mutableStateOf<IpCheckResult?>(null) }
             var isCheckingIp by remember { mutableStateOf(false) }
             var updateProgress by remember { mutableStateOf<Float?>(null) }
             var availableUpdate by remember { mutableStateOf<UpdateManifest?>(null) }
+            var broadcastQueue by remember { mutableStateOf<BroadcastQueueState?>(null) }
 
             val snackbarHostState = remember { SnackbarHostState() }
             val scope = rememberCoroutineScope()
@@ -96,7 +112,41 @@ class MainActivity : ComponentActivity() {
                 while (true) {
                     liveLeases = WorkspaceStore.readAllPoolLeases(this@MainActivity)
                     downloads = WorkspaceStore.readDownloads(this@MainActivity)
-                    delay(2000L)
+                    usages = WorkspaceStore.readAllSlotUsages(this@MainActivity)
+
+                    // Advance Assisted Broadcast queue when current slot returns a step result
+                    val q = broadcastQueue
+                    if (q != null && q.running) {
+                        val step = WorkspaceStore.consumeBroadcastStepResult(this@MainActivity, q.jobId)
+                        if (step != null) {
+                            val updatedResults = q.results + (step.slotId to step.status)
+                            if (step.status == "CANCEL") {
+                                broadcastQueue = q.copy(results = updatedResults, running = false)
+                            } else {
+                                val nextIdx = q.currentIndex + 1
+                                if (nextIdx < q.queueSlotIds.size) {
+                                    val nextSlotId = q.queueSlotIds[nextIdx]
+                                    val nextSlot = slots.firstOrNull { it.slotId == nextSlotId }
+                                    broadcastQueue = q.copy(
+                                        currentIndex = nextIdx,
+                                        results = updatedResults
+                                    )
+                                    if (nextSlot != null) {
+                                        PoolManager.openSlot(
+                                            this@MainActivity,
+                                            nextSlot,
+                                            settings,
+                                            broadcastJobId = q.jobId,
+                                            broadcastPrompt = q.prompt
+                                        )
+                                    }
+                                } else {
+                                    broadcastQueue = q.copy(results = updatedResults, running = false)
+                                }
+                            }
+                        }
+                    }
+                    delay(1000L)
                 }
             }
 
@@ -106,6 +156,10 @@ class MainActivity : ComponentActivity() {
                 } else {
                     KeepAliveService.stop(this@MainActivity)
                 }
+            }
+
+            BackHandler(enabled = subScreen != SubScreen.NONE) {
+                subScreen = SubScreen.NONE
             }
 
             WorkspaceTheme(themeId = settings.themeId) {
@@ -155,6 +209,102 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         )
+                    }
+                } else if (subScreen == SubScreen.BROADCAST) {
+                    Scaffold(snackbarHost = { SnackbarHost(snackbarHostState) }) { pad ->
+                        Column(modifier = Modifier.fillMaxSize().padding(pad)) {
+                            BroadcastScreen(
+                                lang = lang,
+                                slots = slots,
+                                templates = templates,
+                                queueState = broadcastQueue,
+                                onBack = { subScreen = SubScreen.NONE },
+                                onAddTemplate = { title, body ->
+                                    scope.launch {
+                                        val next = templates + BroadcastTemplate(
+                                            id = UUID.randomUUID().toString(),
+                                            title = title,
+                                            body = body
+                                        )
+                                        WorkspaceStore.saveTemplates(this@MainActivity, next)
+                                    }
+                                },
+                                onStartBroadcast = { prompt, chosen ->
+                                    if (chosen.isNotEmpty()) {
+                                        val jobId = UUID.randomUUID().toString()
+                                        broadcastQueue = BroadcastQueueState(
+                                            jobId = jobId,
+                                            prompt = prompt,
+                                            queueSlotIds = chosen.map { it.slotId },
+                                            currentIndex = 0,
+                                            results = emptyMap(),
+                                            running = true
+                                        )
+                                        PoolManager.openSlot(
+                                            this@MainActivity,
+                                            chosen.first(),
+                                            settings,
+                                            broadcastJobId = jobId,
+                                            broadcastPrompt = prompt
+                                        )
+                                    }
+                                },
+                                onCancelBroadcast = {
+                                    broadcastQueue = broadcastQueue?.copy(running = false)
+                                },
+                                onRetryFailed = {
+                                    val q = broadcastQueue ?: return@BroadcastScreen
+                                    val failedIds = q.results.filterValues { it == "FAIL" }.keys.toList()
+                                    val firstSlot = failedIds.firstOrNull()?.let { fid ->
+                                        slots.firstOrNull { it.slotId == fid }
+                                    }
+                                    if (firstSlot != null) {
+                                        val jobId = UUID.randomUUID().toString()
+                                        broadcastQueue = BroadcastQueueState(
+                                            jobId = jobId,
+                                            prompt = q.prompt,
+                                            queueSlotIds = failedIds,
+                                            currentIndex = 0,
+                                            results = emptyMap(),
+                                            running = true
+                                        )
+                                        PoolManager.openSlot(
+                                            this@MainActivity,
+                                            firstSlot,
+                                            settings,
+                                            broadcastJobId = jobId,
+                                            broadcastPrompt = q.prompt
+                                        )
+                                    }
+                                }
+                            )
+                        }
+                    }
+                } else if (subScreen == SubScreen.API_VAULT) {
+                    Scaffold(snackbarHost = { SnackbarHost(snackbarHostState) }) { pad ->
+                        Column(modifier = Modifier.fillMaxSize().padding(pad)) {
+                            ApiKeyVaultScreen(
+                                lang = lang,
+                                keys = apiKeys,
+                                onBack = { subScreen = SubScreen.NONE },
+                                onSaveKey = { item ->
+                                    scope.launch {
+                                        WorkspaceStore.saveApiKeys(this@MainActivity, apiKeys + item)
+                                    }
+                                },
+                                onDeleteKey = { id ->
+                                    scope.launch {
+                                        WorkspaceStore.saveApiKeys(
+                                            this@MainActivity,
+                                            apiKeys.filterNot { it.id == id }
+                                        )
+                                    }
+                                },
+                                onCopied = { msg ->
+                                    scope.launch { snackbarHostState.showSnackbar(msg) }
+                                }
+                            )
+                        }
                     }
                 } else {
                     Scaffold(
@@ -227,6 +377,7 @@ class MainActivity : ComponentActivity() {
                                             }
                                         }
                                     },
+                                    onOpenBroadcast = { subScreen = SubScreen.BROADCAST },
                                     onAddSlot = { p ->
                                         scope.launch {
                                             val added = WorkspaceStore.addNextSlot(this@MainActivity, p)
@@ -299,7 +450,12 @@ class MainActivity : ComponentActivity() {
                                     lang = lang,
                                     slots = slots,
                                     liveLeases = liveLeases,
-                                    downloads = downloads
+                                    usages = usages,
+                                    downloads = downloads,
+                                    onClearDownloads = {
+                                        WorkspaceStore.clearDownloads(this@MainActivity)
+                                        downloads = emptyList()
+                                    }
                                 )
 
                                 2 -> SessionsScreen(
@@ -434,7 +590,8 @@ class MainActivity : ComponentActivity() {
                                         runCatching {
                                             startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                                         }
-                                    }
+                                    },
+                                    onOpenApiKeyVault = { subScreen = SubScreen.API_VAULT }
                                 )
                             }
                         }

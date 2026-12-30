@@ -81,6 +81,7 @@ fun AccountsScreen(
     liveLeases: List<PoolLease>,
     onSelectProvider: (AiProvider) -> Unit,
     onToggleLayout: () -> Unit,
+    onOpenBroadcast: () -> Unit,
     onAddSlot: (AiProvider) -> Unit,
     onOpenSlot: (SlotItem) -> Unit,
     onRenameSlot: (SlotItem, String) -> Unit,
@@ -120,12 +121,17 @@ fun AccountsScreen(
                 style = MaterialTheme.typography.titleLarge,
                 color = MaterialTheme.colorScheme.onBackground
             )
-            IconButton(onClick = onToggleLayout) {
-                Icon(
-                    imageVector = if (settings.layoutMode == LayoutMode.GRID) AppIcons.List else AppIcons.Grid,
-                    contentDescription = Strings.layoutLabel(lang),
-                    tint = MaterialTheme.colorScheme.onBackground
-                )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = onOpenBroadcast) {
+                    Text(Strings.broadcastTitle(lang))
+                }
+                IconButton(onClick = onToggleLayout) {
+                    Icon(
+                        imageVector = if (settings.layoutMode == LayoutMode.GRID) AppIcons.List else AppIcons.Grid,
+                        contentDescription = Strings.layoutLabel(lang),
+                        tint = MaterialTheme.colorScheme.onBackground
+                    )
+                }
             }
         }
 

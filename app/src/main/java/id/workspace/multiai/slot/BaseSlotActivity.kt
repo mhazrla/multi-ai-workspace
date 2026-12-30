@@ -48,6 +48,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -86,12 +87,14 @@ import id.workspace.multiai.MainActivity
 import id.workspace.multiai.core.AiProvider
 import id.workspace.multiai.core.AppLanguage
 import id.workspace.multiai.core.AppThemeId
+import id.workspace.multiai.core.BroadcastStepResult
 import id.workspace.multiai.core.DownloadEntry
 import id.workspace.multiai.core.NetworkUtils
 import id.workspace.multiai.core.PoolLease
 import id.workspace.multiai.core.PoolManager
 import id.workspace.multiai.core.ProxyConfig
 import id.workspace.multiai.core.ProxyProtocol
+import id.workspace.multiai.core.SlotUsageEstimate
 import id.workspace.multiai.core.Strings
 import id.workspace.multiai.core.WorkspaceStore
 import id.workspace.multiai.ui.components.AppIcons
@@ -128,6 +131,9 @@ abstract class BaseSlotActivity : ComponentActivity() {
     private var ipCheckUrl: String = ""
     private var proxyBlockedErrorState = mutableStateOf<String?>(null)
     private var authAttempts = 0
+
+    private var activeBroadcastJobId = mutableStateOf<String?>(null)
+    private var activeBroadcastPrompt = mutableStateOf<String?>(null)
 
     private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
     private var pendingWebPermissionRequest: PermissionRequest? = null
@@ -206,6 +212,7 @@ abstract class BaseSlotActivity : ComponentActivity() {
             )
         }
         ipCheckUrl = intent.getStringExtra(PoolManager.EXTRA_IP_CHECK_URL).orEmpty()
+        readBroadcastExtras(intent)
 
         val resetData = intent.getBooleanExtra(PoolManager.EXTRA_RESET_DATA, false)
         if (resetData) {
@@ -309,6 +316,18 @@ abstract class BaseSlotActivity : ComponentActivity() {
                             terminatePoolProcess()
                         }
                     )
+
+                    val bcJobId = activeBroadcastJobId.value
+                    val bcPrompt = activeBroadcastPrompt.value
+                    if (bcJobId != null && bcPrompt != null) {
+                        AssistedBroadcastBar(
+                            lang = lang,
+                            onRefill = { injectBroadcastPrompt(bcPrompt) },
+                            onMarkOk = { finishBroadcastStep(bcJobId, "OK") },
+                            onMarkFail = { finishBroadcastStep(bcJobId, "FAIL") },
+                            onCancel = { finishBroadcastStep(bcJobId, "CANCEL") }
+                        )
+                    }
                 }
             }
         }
@@ -396,6 +415,108 @@ abstract class BaseSlotActivity : ComponentActivity() {
         super.onPause()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        readBroadcastExtras(intent)
+        activeBroadcastPrompt.value?.let { prompt ->
+            if (::webView.isInitialized) {
+                injectBroadcastPrompt(prompt)
+            }
+        }
+    }
+
+    private fun readBroadcastExtras(intent: Intent) {
+        val jobId = intent.getStringExtra(PoolManager.EXTRA_BROADCAST_JOB_ID)
+        val prompt = intent.getStringExtra(PoolManager.EXTRA_BROADCAST_PROMPT)
+        if (!jobId.isNullOrBlank() && !prompt.isNullOrBlank()) {
+            activeBroadcastJobId.value = jobId
+            activeBroadcastPrompt.value = prompt
+        }
+    }
+
+    private fun injectBroadcastPrompt(prompt: String) {
+        val encoded = Json.encodeToString(kotlinx.serialization.serializer<String>(), prompt)
+        val js = """
+            (function(text) {
+              const selectors = [
+                'textarea[data-testid*="composer"]',
+                'textarea[placeholder]',
+                'div[contenteditable="true"][role="textbox"]',
+                'div[contenteditable="true"].ProseMirror',
+                'div[contenteditable="true"]',
+                'textarea'
+              ];
+              let el = null;
+              for (const sel of selectors) {
+                const candidates = Array.from(document.querySelectorAll(sel));
+                el = candidates.find(c => c.offsetParent !== null);
+                if (el) break;
+              }
+              if (!el) return 'NO_COMPOSER';
+              el.focus();
+              if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+                const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                if (setter) setter.call(el, text); else el.value = text;
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+              } else {
+                try {
+                  document.execCommand('selectAll', false, null);
+                  document.execCommand('insertText', false, text);
+                } catch (_) {
+                  el.textContent = text;
+                }
+                el.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+              }
+              return 'FILLED';
+            })($encoded);
+        """.trimIndent()
+        webView.evaluateJavascript(js) { res ->
+            if (res?.contains("NO_COMPOSER") == true) {
+                Toast.makeText(
+                    this,
+                    Strings.tr(lang, "Kolom chat belum siap, coba tap Isi Ulang", "Chat box not ready yet, tap Refill"),
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    private fun finishBroadcastStep(jobId: String, status: String) {
+        WorkspaceStore.writeBroadcastStepResult(
+            this,
+            BroadcastStepResult(
+                jobId = jobId,
+                slotId = slotId,
+                status = status,
+                timestamp = System.currentTimeMillis()
+            )
+        )
+        activeBroadcastJobId.value = null
+        activeBroadcastPrompt.value = null
+        returnToDashboard()
+    }
+
+    private fun handleUsageMessage(raw: String) {
+        val obj = runCatching { Json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return
+        val plan = obj["plan"]?.jsonPrimitive?.content.orEmpty()
+        val usage = obj["usage"]?.jsonPrimitive?.content.orEmpty()
+        val reset = obj["reset"]?.jsonPrimitive?.content.orEmpty()
+        if (plan.isBlank() && usage.isBlank() && reset.isBlank()) return
+        WorkspaceStore.writeSlotUsage(
+            this,
+            SlotUsageEstimate(
+                slotId = slotId,
+                plan = plan,
+                usageSummary = usage,
+                resetHint = reset,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+    }
+
     override fun onDestroy() {
         runCatching { unregisterReceiver(closePoolReceiver) }
         runCatching { webView.destroy() }
@@ -478,6 +599,14 @@ abstract class BaseSlotActivity : ComponentActivity() {
                 if (!AiProvider.isProviderOrigin(provider, sourceOrigin.host)) return@addWebMessageListener
                 handleBlobMessage(message.data ?: return@addWebMessageListener)
             }
+            WebViewCompat.addWebMessageListener(
+                wv,
+                "WorkspaceUsageBridge",
+                provider.originRules
+            ) { _, message, sourceOrigin, _, _ ->
+                if (!AiProvider.isProviderOrigin(provider, sourceOrigin.host)) return@addWebMessageListener
+                handleUsageMessage(message.data ?: return@addWebMessageListener)
+            }
         }
 
         wv.webViewClient = object : WebViewClient() {
@@ -546,6 +675,10 @@ abstract class BaseSlotActivity : ComponentActivity() {
                 val host = url?.let { Uri.parse(it).host }
                 if (AiProvider.isProviderOrigin(provider, host)) {
                     view?.evaluateJavascript(BLOB_HOOK_JS, null)
+                    view?.evaluateJavascript(USAGE_PROBE_JS, null)
+                    activeBroadcastPrompt.value?.let { prompt ->
+                        injectBroadcastPrompt(prompt)
+                    }
                 }
             }
         }
@@ -998,6 +1131,68 @@ abstract class BaseSlotActivity : ComponentActivity() {
               };
             })();
         """
+
+        private const val USAGE_PROBE_JS = """
+            (function() {
+              if (!window.WorkspaceUsageBridge) return;
+              try {
+                const txt = (document.body && document.body.innerText) ? document.body.innerText.slice(0, 6000) : '';
+                const planMatch = txt.match(/\b(Free|Plus|Pro|Team|Enterprise|Max|Ultra)\b/i);
+                const pctMatch = txt.match(/(\d{1,3}\s*%\s*(used|left|remaining)?)/i);
+                const resetMatch = txt.match(/(resets?\s+in\s+[^\n.]{2,30})/i);
+                window.WorkspaceUsageBridge.postMessage(JSON.stringify({
+                  plan: planMatch ? planMatch[1] : '',
+                  usage: pctMatch ? pctMatch[1] : '',
+                  reset: resetMatch ? resetMatch[1] : ''
+                }));
+              } catch (_) {}
+            })();
+        """
+    }
+}
+
+@Composable
+private fun BoxScope.AssistedBroadcastBar(
+    lang: AppLanguage,
+    onRefill: () -> Unit,
+    onMarkOk: () -> Unit,
+    onMarkFail: () -> Unit,
+    onCancel: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+        shadowElevation = 6.dp,
+        modifier = Modifier
+            .align(Alignment.TopCenter)
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .zIndex(12f)
+            .border(1.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(16.dp))
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Text(
+                text = Strings.broadcastAssistedHint(lang),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                TextButton(onClick = onRefill) { Text(Strings.broadcastRefill(lang)) }
+                Button(onClick = onMarkOk, shape = RoundedCornerShape(20.dp)) {
+                    Text(Strings.broadcastMarkOk(lang))
+                }
+                TextButton(onClick = onMarkFail) {
+                    Text(Strings.broadcastMarkFail(lang), color = LocalWorkspacePalette.current.statusError)
+                }
+                TextButton(onClick = onCancel) {
+                    Text(Strings.broadcastCancel(lang))
+                }
+            }
+        }
     }
 }
 

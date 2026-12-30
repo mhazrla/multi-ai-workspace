@@ -16,11 +16,19 @@ private val Context.workspaceDataStore by preferencesDataStore(name = "workspace
 object WorkspaceStore {
     private val KEY_SETTINGS = stringPreferencesKey("settings_json")
     private val KEY_SLOTS = stringPreferencesKey("slots_json")
+    private val KEY_API_KEYS = stringPreferencesKey("api_keys_json")
+    private val KEY_TEMPLATES = stringPreferencesKey("broadcast_templates_json")
 
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
     }
+
+    private val defaultTemplates = listOf(
+        BroadcastTemplate("t1", "Cek Tugas", "Halo, tolong cek status tugas terbaru dan laporkan progresnya."),
+        BroadcastTemplate("t2", "Ringkas", "Ringkas poin utama dari pekerjaan terakhir dalam 3 bullet singkat."),
+        BroadcastTemplate("t3", "Cek Stok", "Tolong cek kesiapan stok konten dan daftar item yang menunggu review.")
+    )
 
     fun settingsFlow(context: Context): Flow<AppSettings> =
         context.workspaceDataStore.data.map { prefs ->
@@ -34,6 +42,21 @@ object WorkspaceStore {
             prefs[KEY_SLOTS]?.let { raw ->
                 runCatching { json.decodeFromString<List<SlotItem>>(raw) }.getOrNull()
             } ?: emptyList()
+        }
+
+    fun apiKeysFlow(context: Context): Flow<List<ApiKeyItem>> =
+        context.workspaceDataStore.data.map { prefs ->
+            prefs[KEY_API_KEYS]?.let { raw ->
+                runCatching { json.decodeFromString<List<ApiKeyItem>>(raw) }.getOrNull()
+            } ?: emptyList()
+        }
+
+    fun templatesFlow(context: Context): Flow<List<BroadcastTemplate>> =
+        context.workspaceDataStore.data.map { prefs ->
+            val saved = prefs[KEY_TEMPLATES]?.let { raw ->
+                runCatching { json.decodeFromString<List<BroadcastTemplate>>(raw) }.getOrNull()
+            }
+            if (saved.isNullOrEmpty()) defaultTemplates else saved
         }
 
     suspend fun getSettings(context: Context): AppSettings = settingsFlow(context).first()
@@ -52,6 +75,18 @@ object WorkspaceStore {
     suspend fun saveSlots(context: Context, slots: List<SlotItem>) {
         context.workspaceDataStore.edit { prefs ->
             prefs[KEY_SLOTS] = json.encodeToString(slots)
+        }
+    }
+
+    suspend fun saveApiKeys(context: Context, keys: List<ApiKeyItem>) {
+        context.workspaceDataStore.edit { prefs ->
+            prefs[KEY_API_KEYS] = json.encodeToString(keys)
+        }
+    }
+
+    suspend fun saveTemplates(context: Context, templates: List<BroadcastTemplate>) {
+        context.workspaceDataStore.edit { prefs ->
+            prefs[KEY_TEMPLATES] = json.encodeToString(templates)
         }
     }
 
@@ -88,17 +123,20 @@ object WorkspaceStore {
     private fun runtimeDir(context: Context): File =
         File(context.filesDir, "runtime").apply { mkdirs() }
 
+    private fun writeAtomic(target: File, content: String) {
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        tmp.writeText(content)
+        if (!tmp.renameTo(target)) {
+            target.writeText(content)
+            tmp.delete()
+        }
+    }
+
     private fun leaseFile(context: Context, poolIndex: Int): File =
         File(runtimeDir(context), "pool_$poolIndex.json")
 
     fun writePoolLease(context: Context, lease: PoolLease) {
-        val target = leaseFile(context, lease.poolIndex)
-        val tmp = File(target.parentFile, "${target.name}.tmp")
-        tmp.writeText(json.encodeToString(lease))
-        if (!tmp.renameTo(target)) {
-            target.writeText(json.encodeToString(lease))
-            tmp.delete()
-        }
+        writeAtomic(leaseFile(context, lease.poolIndex), json.encodeToString(lease))
     }
 
     fun clearPoolLease(context: Context, poolIndex: Int) {
@@ -121,14 +159,7 @@ object WorkspaceStore {
     fun appendDownload(context: Context, entry: DownloadEntry) {
         val current = readDownloads(context).toMutableList()
         current.add(0, entry)
-        val trimmed = current.take(50)
-        val target = downloadLogFile(context)
-        val tmp = File(target.parentFile, "${target.name}.tmp")
-        tmp.writeText(json.encodeToString(trimmed))
-        if (!tmp.renameTo(target)) {
-            target.writeText(json.encodeToString(trimmed))
-            tmp.delete()
-        }
+        writeAtomic(downloadLogFile(context), json.encodeToString(current.take(50)))
     }
 
     fun readDownloads(context: Context): List<DownloadEntry> {
@@ -136,5 +167,42 @@ object WorkspaceStore {
         if (!f.exists()) return emptyList()
         return runCatching { json.decodeFromString<List<DownloadEntry>>(f.readText()) }
             .getOrDefault(emptyList())
+    }
+
+    @Synchronized
+    fun clearDownloads(context: Context) {
+        downloadLogFile(context).delete()
+    }
+
+    fun writeSlotUsage(context: Context, usage: SlotUsageEstimate) {
+        val safeId = usage.slotId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+        val file = File(runtimeDir(context), "usage_$safeId.json")
+        writeAtomic(file, json.encodeToString(usage))
+    }
+
+    fun readAllSlotUsages(context: Context): Map<String, SlotUsageEstimate> {
+        val dir = runtimeDir(context)
+        val files = dir.listFiles { _, name -> name.startsWith("usage_") && name.endsWith(".json") }
+            ?: return emptyMap()
+        return files.mapNotNull { f ->
+            runCatching { json.decodeFromString<SlotUsageEstimate>(f.readText()) }.getOrNull()
+        }.associateBy { it.slotId }
+    }
+
+    private fun broadcastStepFile(context: Context): File =
+        File(runtimeDir(context), "bc_step.json")
+
+    fun writeBroadcastStepResult(context: Context, result: BroadcastStepResult) {
+        writeAtomic(broadcastStepFile(context), json.encodeToString(result))
+    }
+
+    fun consumeBroadcastStepResult(context: Context, jobId: String): BroadcastStepResult? {
+        val f = broadcastStepFile(context)
+        if (!f.exists()) return null
+        val parsed = runCatching { json.decodeFromString<BroadcastStepResult>(f.readText()) }.getOrNull()
+            ?: return null
+        if (parsed.jobId != jobId) return null
+        f.delete()
+        return parsed
     }
 }

@@ -61,7 +61,8 @@ fun SettingsScreen(
     onInstallAvailableUpdate: (UpdateManifest) -> Unit,
     onDismissAvailableUpdate: () -> Unit,
     onToggleKeepAlive: (Boolean) -> Unit,
-    onOpenBatteryOptimization: () -> Unit
+    onOpenBatteryOptimization: () -> Unit,
+    onOpenApiKeyVault: () -> Unit
 ) {
     val lang = settings.language
     var showGlobalProxyDialog by remember { mutableStateOf(false) }
@@ -182,6 +183,11 @@ fun SettingsScreen(
             headlineContent = { Text(Strings.batteryOptLabel(lang)) },
             supportingContent = { Text(Strings.batteryOptDesc(lang)) },
             modifier = Modifier.clickable(onClick = onOpenBatteryOptimization)
+        )
+        ListItem(
+            headlineContent = { Text(Strings.apiKeyVaultTitle(lang)) },
+            supportingContent = { Text(Strings.apiKeyVaultDesc(lang)) },
+            modifier = Modifier.clickable(onClick = onOpenApiKeyVault)
         )
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outline)

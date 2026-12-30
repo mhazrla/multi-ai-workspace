@@ -92,6 +92,40 @@ object Strings {
         "Allow installs from this source in Settings, then tap Install again."
     )
 
+    // Phase 3: Assisted Broadcast, Monitor Estimates & Encrypted API Key Vault
+    fun broadcastTitle(lang: AppLanguage) = tr(lang, "Broadcast", "Broadcast")
+    fun broadcastAssistedHint(lang: AppLanguage) = tr(
+        lang,
+        "Mode Bantu: prompt diisi otomatis, periksa lalu tekan Kirim di halaman AI.",
+        "Assisted Mode: prompt is auto-filled, review and tap Send on the AI page."
+    )
+    fun broadcastStart(lang: AppLanguage, count: Int) = tr(
+        lang,
+        "Mulai Broadcast ($count Slot)",
+        "Start Broadcast ($count Slots)"
+    )
+    fun broadcastRefill(lang: AppLanguage) = tr(lang, "Isi Ulang", "Refill")
+    fun broadcastMarkOk(lang: AppLanguage) = tr(lang, "OK & Lanjut", "OK & Next")
+    fun broadcastMarkFail(lang: AppLanguage) = tr(lang, "Gagal", "Fail")
+    fun broadcastCancel(lang: AppLanguage) = tr(lang, "Batalkan", "Cancel")
+    fun broadcastRetryFailed(lang: AppLanguage) = tr(lang, "Ulangi yang Gagal", "Retry Failed")
+    fun addTemplate(lang: AppLanguage) = tr(lang, "+ Template", "+ Template")
+
+    fun estimateBadge(lang: AppLanguage) = tr(lang, "Perkiraan", "Estimate")
+    fun clearLog(lang: AppLanguage) = tr(lang, "Bersihkan Log", "Clear Log")
+
+    fun apiKeyVaultTitle(lang: AppLanguage) = tr(lang, "Bank API Key", "API Key Vault")
+    fun apiKeyVaultDesc(lang: AppLanguage) = tr(
+        lang,
+        "Terenkripsi lokal (Android Keystore). Hanya brankas & salin cepat.",
+        "Locally encrypted (Android Keystore). Vault & quick-copy only."
+    )
+    fun addApiKey(lang: AppLanguage) = tr(lang, "Tambah API Key", "Add API Key")
+    fun copy(lang: AppLanguage) = tr(lang, "Salin", "Copy")
+    fun copied(lang: AppLanguage) = tr(lang, "Disalin ke clipboard.", "Copied to clipboard.")
+    fun delete(lang: AppLanguage) = tr(lang, "Hapus", "Delete")
+    fun back(lang: AppLanguage) = tr(lang, "Kembali", "Back")
+
     fun powerSection(lang: AppLanguage) = tr(lang, "Keamanan & Daya", "Security & Power")
     fun keepAliveLabel(lang: AppLanguage) = tr(lang, "Jaga Sesi Tetap Hidup (Keep-Alive)", "Keep Sessions Alive")
     fun keepAliveDesc(lang: AppLanguage) = tr(

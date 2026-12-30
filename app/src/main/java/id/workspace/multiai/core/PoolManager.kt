@@ -28,6 +28,8 @@ object PoolManager {
     const val EXTRA_PROXY_USER = "proxy_user"
     const val EXTRA_PROXY_PASS = "proxy_pass"
     const val EXTRA_IP_CHECK_URL = "ip_check_url"
+    const val EXTRA_BROADCAST_JOB_ID = "broadcast_job_id"
+    const val EXTRA_BROADCAST_PROMPT = "broadcast_prompt"
 
     private val poolActivities = listOf(
         SlotPool1Activity::class.java,
@@ -43,7 +45,9 @@ object PoolManager {
         slot: SlotItem,
         settings: AppSettings,
         resetData: Boolean = false,
-        forceRestart: Boolean = false
+        forceRestart: Boolean = false,
+        broadcastJobId: String? = null,
+        broadcastPrompt: String? = null
     ): Int {
         val leases = WorkspaceStore.readAllPoolLeases(context)
         val existing = leases.firstOrNull { it.slotId == slot.slotId }
@@ -106,6 +110,10 @@ object PoolManager {
             putExtra(EXTRA_PROXY_USER, effectiveProxy?.username ?: "")
             putExtra(EXTRA_PROXY_PASS, plainPassword)
             putExtra(EXTRA_IP_CHECK_URL, settings.ipCheckUrl)
+            if (!broadcastJobId.isNullOrBlank() && !broadcastPrompt.isNullOrBlank()) {
+                putExtra(EXTRA_BROADCAST_JOB_ID, broadcastJobId)
+                putExtra(EXTRA_BROADCAST_PROMPT, broadcastPrompt)
+            }
         }
         context.startActivity(intent)
         return poolIndex
