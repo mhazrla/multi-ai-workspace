@@ -769,6 +769,14 @@ abstract class BaseSlotActivity : ComponentActivity() {
                 handler?.cancel()
             }
 
+            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                val host = url?.let { Uri.parse(it).host }
+                if (AiProvider.isProviderOrigin(provider, host)) {
+                    view?.evaluateJavascript(PROFILE_PROBE_JS, null)
+                }
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 authAttempts = 0
@@ -1427,6 +1435,32 @@ abstract class BaseSlotActivity : ComponentActivity() {
                     }
                   } catch (_) {}
                   return p;
+                };
+              }
+
+              if (!window.__slotraXhrHooked && window.XMLHttpRequest) {
+                window.__slotraXhrHooked = true;
+                const origOpen = XMLHttpRequest.prototype.open;
+                const origSend = XMLHttpRequest.prototype.send;
+                XMLHttpRequest.prototype.open = function(method, url) {
+                  this.__slotraUrl = typeof url === 'string' ? url : '';
+                  return origOpen.apply(this, arguments);
+                };
+                XMLHttpRequest.prototype.send = function() {
+                  try {
+                    const url = this.__slotraUrl || '';
+                    if (/(me|user|profile|account|session|auth|bootstrap|init|whoami)/i.test(url)) {
+                      this.addEventListener('load', function() {
+                        try {
+                          if (this.status >= 200 && this.status < 300 && typeof this.responseText === 'string' && this.responseText[0] === '{') {
+                            const res = extractFromObj(JSON.parse(this.responseText), 0);
+                            if (res) postProfile(res.name, res.avatarUrl);
+                          }
+                        } catch (_) {}
+                      });
+                    }
+                  } catch (_) {}
+                  return origSend.apply(this, arguments);
                 };
               }
 
