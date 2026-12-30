@@ -64,6 +64,8 @@ import androidx.compose.ui.unit.sp
 import id.workspace.multiai.core.AppSettings
 import id.workspace.multiai.core.QuotaExceededException
 import id.workspace.multiai.core.SecureVault
+import id.workspace.multiai.core.SlotItem
+import id.workspace.multiai.core.SlotProfileCache
 import id.workspace.multiai.core.Strings
 import id.workspace.multiai.core.TalkClient
 import id.workspace.multiai.core.TalkLocalDb
@@ -110,6 +112,8 @@ private val DefaultRooms = listOf(
 @Composable
 fun TalkScreen(
     settings: AppSettings,
+    slots: List<SlotItem>,
+    profiles: Map<String, SlotProfileCache>,
     onOpenSettings: () -> Unit,
     onInChatRoomChanged: (Boolean) -> Unit
 ) {
@@ -171,6 +175,7 @@ fun TalkScreen(
     var quotaBlocked by remember { mutableStateOf(false) }
 
     var inputText by remember { mutableStateOf("") }
+    var showTagPicker by remember { mutableStateOf(false) }
     var showAttachSheet by remember { mutableStateOf(false) }
     var showCreatePoll by remember { mutableStateOf(false) }
     var showCreateApproval by remember { mutableStateOf(false) }
@@ -381,24 +386,40 @@ fun TalkScreen(
                 }
             }
 
-            // Contextual @mention strip when user types '@'
+            // Tag Anggota (@mention) strip: opens via '@' button OR when typing '@'
+            val tagCandidates = remember(members, slots, profiles) {
+                val names = linkedSetOf("semua")
+                members.forEach { if (it.name.isNotBlank()) names.add(it.name) }
+                slots.forEach { s ->
+                    val n = if (s.customRenamed) s.name else (profiles[s.slotId]?.detectedName?.ifBlank { s.name } ?: s.name)
+                    if (n.isNotBlank()) names.add(n.replace(" ", "-"))
+                }
+                names.toList()
+            }
             val lastWord = inputText.substringAfterLast(' ')
-            if (lastWord.startsWith("@") && members.isNotEmpty()) {
-                val query = lastWord.drop(1).lowercase()
-                val matched = members.filter { it.name.lowercase().contains(query) }.take(5)
+            val typedAt = lastWord.startsWith("@")
+            if (showTagPicker || typedAt) {
+                val query = if (typedAt) lastWord.drop(1).lowercase() else ""
+                val matched = tagCandidates.filter { it.lowercase().contains(query) }.take(8)
                 if (matched.isNotEmpty()) {
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
                     ) {
-                        matched.forEach { m ->
+                        matched.forEach { name ->
                             FilterChip(
                                 selected = false,
                                 onClick = {
-                                    val prefix = inputText.dropLast(lastWord.length)
-                                    inputText = "$prefix@${m.name} "
+                                    if (typedAt) {
+                                        val prefix = inputText.dropLast(lastWord.length)
+                                        inputText = "$prefix@$name "
+                                    } else {
+                                        val spacer = if (inputText.isEmpty() || inputText.endsWith(" ")) "" else " "
+                                        inputText = "$inputText$spacer@$name "
+                                    }
+                                    showTagPicker = false
                                 },
-                                label = { Text("@${m.name}") }
+                                label = { Text("@$name") }
                             )
                         }
                     }
@@ -422,11 +443,21 @@ fun TalkScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.padding(start = 4.dp, end = 8.dp)
                     ) {
-                        IconButton(onClick = { showAttachSheet = true }, modifier = Modifier.size(40.dp)) {
+                        IconButton(onClick = { showAttachSheet = true }, modifier = Modifier.size(38.dp)) {
                             Icon(
                                 AppIcons.Add,
                                 contentDescription = Strings.tr(lang, "Lampiran", "Attach"),
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        TextButton(
+                            onClick = { showTagPicker = !showTagPicker },
+                            modifier = Modifier.size(38.dp)
+                        ) {
+                            Text(
+                                text = "@",
+                                fontWeight = FontWeight.Bold,
+                                color = if (showTagPicker) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                         OutlinedTextField(

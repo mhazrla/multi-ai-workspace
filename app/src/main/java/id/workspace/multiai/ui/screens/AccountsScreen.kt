@@ -58,10 +58,12 @@ import id.workspace.multiai.core.NetworkUtils
 import id.workspace.multiai.core.PoolLease
 import id.workspace.multiai.core.ProxyConfig
 import id.workspace.multiai.core.SlotItem
+import id.workspace.multiai.core.SlotProfileCache
 import id.workspace.multiai.core.SlotProxyMode
 import id.workspace.multiai.core.Strings
 import id.workspace.multiai.ui.components.AppIcons
 import id.workspace.multiai.ui.components.ProxyConfigDialog
+import id.workspace.multiai.ui.components.SlotAvatar
 import id.workspace.multiai.ui.theme.LocalWorkspacePalette
 
 private val AvatarColors = listOf(
@@ -78,6 +80,7 @@ private val AvatarColors = listOf(
 fun AccountsScreen(
     settings: AppSettings,
     slots: List<SlotItem>,
+    profiles: Map<String, SlotProfileCache>,
     liveLeases: List<PoolLease>,
     onSelectProvider: (AiProvider) -> Unit,
     onToggleLayout: () -> Unit,
@@ -85,6 +88,7 @@ fun AccountsScreen(
     onAddSlot: (AiProvider) -> Unit,
     onOpenSlot: (SlotItem) -> Unit,
     onRenameSlot: (SlotItem, String) -> Unit,
+    onUpdateSlotTag: (SlotItem, String) -> Unit,
     onCycleAvatarColor: (SlotItem) -> Unit,
     onToggleDesktopMode: (SlotItem) -> Unit,
     onUpdateSlotProxy: (SlotItem, SlotProxyMode, ProxyConfig) -> Unit,
@@ -102,6 +106,7 @@ fun AccountsScreen(
 
     var sheetSlot by remember { mutableStateOf<SlotItem?>(null) }
     var renameTarget by remember { mutableStateOf<SlotItem?>(null) }
+    var tagTarget by remember { mutableStateOf<SlotItem?>(null) }
     var proxyTarget by remember { mutableStateOf<SlotItem?>(null) }
     var resetTarget by remember { mutableStateOf<SlotItem?>(null) }
 
@@ -175,8 +180,12 @@ fun AccountsScreen(
                 items(providerSlots, key = { it.slotId }) { slot ->
                     val effectiveProxy = NetworkUtils.resolveEffectiveProxy(slot, settings)
                     val proxyBadge = effectiveProxy?.shortLabel() ?: Strings.noProxy(lang)
+                    val prof = profiles[slot.slotId]
+                    val displayName = if (slot.customRenamed) slot.name else (prof?.detectedName?.ifBlank { slot.name } ?: slot.name)
                     SlotCard(
                         slot = slot,
+                        displayName = displayName,
+                        avatarUpdatedAt = prof?.updatedAt ?: 0L,
                         isLive = liveMap.containsKey(slot.slotId),
                         proxyLabel = proxyBadge,
                         lang = lang,
@@ -200,8 +209,12 @@ fun AccountsScreen(
                 items(providerSlots, key = { it.slotId }) { slot ->
                     val effectiveProxy = NetworkUtils.resolveEffectiveProxy(slot, settings)
                     val proxyBadge = effectiveProxy?.shortLabel() ?: Strings.noProxy(lang)
+                    val prof = profiles[slot.slotId]
+                    val displayName = if (slot.customRenamed) slot.name else (prof?.detectedName?.ifBlank { slot.name } ?: slot.name)
                     SlotCard(
                         slot = slot,
+                        displayName = displayName,
+                        avatarUpdatedAt = prof?.updatedAt ?: 0L,
                         isLive = liveMap.containsKey(slot.slotId),
                         proxyLabel = proxyBadge,
                         lang = lang,
@@ -222,31 +235,26 @@ fun AccountsScreen(
     sheetSlot?.let { target ->
         val lease = liveMap[target.slotId]
         val providerName = AiProvider.fromId(target.providerId).displayName
-        val avatarBg = AvatarColors[target.avatarColorIndex % AvatarColors.size]
+        val prof = profiles[target.slotId]
+        val displayName = if (target.customRenamed) target.name else (prof?.detectedName?.ifBlank { target.name } ?: target.name)
         ModalBottomSheet(onDismissRequest = { sheetSlot = null }) {
             Column(modifier = Modifier.padding(bottom = 24.dp)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)
                 ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(CircleShape)
-                            .background(avatarBg)
-                    ) {
-                        Text(
-                            text = target.name.firstOrNull()?.uppercaseChar()?.toString() ?: "?",
-                            color = Color.White,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
+                    SlotAvatar(
+                        slotId = target.slotId,
+                        displayName = displayName,
+                        colorIndex = target.avatarColorIndex,
+                        size = 40.dp,
+                        avatarUpdatedAt = prof?.updatedAt ?: 0L
+                    )
                     Spacer(Modifier.width(12.dp))
                     Column {
-                        Text(target.name, style = MaterialTheme.typography.titleMedium)
+                        Text(displayName, style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "$providerName · Slot ${target.index}",
+                            "$providerName · Slot ${target.index}" + if (target.tag.isNotBlank()) " · #${target.tag}" else "",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -262,6 +270,14 @@ fun AccountsScreen(
                     modifier = Modifier.clickable {
                         sheetSlot = null
                         renameTarget = target
+                    }
+                )
+                ListItem(
+                    headlineContent = { Text(Strings.setSlotTag(lang)) },
+                    leadingContent = { Icon(AppIcons.Chat, contentDescription = null) },
+                    modifier = Modifier.clickable {
+                        sheetSlot = null
+                        tagTarget = target
                     }
                 )
                 ListItem(
@@ -364,6 +380,31 @@ fun AccountsScreen(
         )
     }
 
+    tagTarget?.let { target ->
+        var tagText by remember(target.slotId) { mutableStateOf(target.tag) }
+        AlertDialog(
+            onDismissRequest = { tagTarget = null },
+            title = { Text(Strings.setSlotTag(lang)) },
+            text = {
+                OutlinedTextField(
+                    value = tagText,
+                    onValueChange = { tagText = it },
+                    placeholder = { Text("Konten / Riset / Teknis") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onUpdateSlotTag(target, tagText.trim())
+                    tagTarget = null
+                }) { Text(Strings.save(lang)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { tagTarget = null }) { Text(Strings.cancel(lang)) }
+            }
+        )
+    }
+
     resetTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { resetTarget = null },
@@ -385,6 +426,8 @@ fun AccountsScreen(
 @Composable
 private fun SlotCard(
     slot: SlotItem,
+    displayName: String,
+    avatarUpdatedAt: Long,
     isLive: Boolean,
     proxyLabel: String,
     lang: AppLanguage,
@@ -392,8 +435,6 @@ private fun SlotCard(
     onClick: () -> Unit,
     onMore: () -> Unit
 ) {
-    val avatarBg = AvatarColors[slot.avatarColorIndex % AvatarColors.size]
-    val initial = slot.name.firstOrNull()?.uppercaseChar()?.toString() ?: "?"
     OutlinedCard(
         shape = RoundedCornerShape(16.dp),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
@@ -411,26 +452,31 @@ private fun SlotCard(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.weight(1f)
                 ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .background(avatarBg)
-                    ) {
-                        Text(
-                            text = initial,
-                            color = Color.White,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        text = slot.name,
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                    SlotAvatar(
+                        slotId = slot.slotId,
+                        displayName = displayName,
+                        colorIndex = slot.avatarColorIndex,
+                        size = 34.dp,
+                        avatarUpdatedAt = avatarUpdatedAt
                     )
+                    Spacer(Modifier.width(10.dp))
+                    Column {
+                        Text(
+                            text = displayName,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (slot.tag.isNotBlank()) {
+                            Text(
+                                text = "#${slot.tag}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
                 IconButton(onClick = onMore, modifier = Modifier.size(32.dp)) {
                     Icon(AppIcons.MoreVert, contentDescription = null)

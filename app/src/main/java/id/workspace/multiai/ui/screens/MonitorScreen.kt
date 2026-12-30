@@ -42,8 +42,10 @@ import id.workspace.multiai.core.AppLanguage
 import id.workspace.multiai.core.DownloadEntry
 import id.workspace.multiai.core.PoolLease
 import id.workspace.multiai.core.SlotItem
+import id.workspace.multiai.core.SlotProfileCache
 import id.workspace.multiai.core.SlotUsageEstimate
 import id.workspace.multiai.core.Strings
+import id.workspace.multiai.ui.components.SlotAvatar
 import id.workspace.multiai.ui.theme.LocalWorkspacePalette
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -62,6 +64,7 @@ private val CompactAvatarColors = listOf(
 fun MonitorScreen(
     lang: AppLanguage,
     slots: List<SlotItem>,
+    profiles: Map<String, SlotProfileCache>,
     liveLeases: List<PoolLease>,
     usages: Map<String, SlotUsageEstimate>,
     downloads: List<DownloadEntry>,
@@ -172,7 +175,8 @@ fun MonitorScreen(
                             val provider = AiProvider.fromId(slot.providerId)
                             val isLive = slot.slotId in liveIds
                             val est = usages[slot.slotId]
-                            val avatarColor = CompactAvatarColors[slot.avatarColorIndex % CompactAvatarColors.size]
+                            val prof = profiles[slot.slotId]
+                            val displayName = if (slot.customRenamed) slot.name else (prof?.detectedName?.ifBlank { slot.name } ?: slot.name)
                             val metricText = est?.usageSummary?.ifBlank { est.plan } ?: "-"
 
                             Row(
@@ -186,24 +190,17 @@ fun MonitorScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier.weight(1f)
                                 ) {
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier
-                                            .size(28.dp)
-                                            .clip(CircleShape)
-                                            .background(avatarColor)
-                                    ) {
-                                        Text(
-                                            text = slot.name.firstOrNull()?.uppercaseChar()?.toString() ?: "?",
-                                            color = Color.White,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
+                                    SlotAvatar(
+                                        slotId = slot.slotId,
+                                        displayName = displayName,
+                                        colorIndex = slot.avatarColorIndex,
+                                        size = 28.dp,
+                                        avatarUpdatedAt = prof?.updatedAt ?: 0L
+                                    )
                                     Spacer(Modifier.width(10.dp))
                                     Column {
                                         Text(
-                                            text = slot.name,
+                                            text = displayName,
                                             style = MaterialTheme.typography.bodyMedium,
                                             fontWeight = FontWeight.SemiBold,
                                             maxLines = 1,

@@ -65,7 +65,17 @@ data class SlotItem(
     val lastOpenedAt: Long = 0L,
     val hasSessionHint: Boolean = false,
     val proxyMode: SlotProxyMode = SlotProxyMode.INHERIT_GLOBAL,
-    val customProxy: ProxyConfig = ProxyConfig()
+    val customProxy: ProxyConfig = ProxyConfig(),
+    val customRenamed: Boolean = false,
+    val tag: String = ""
+)
+
+@Serializable
+data class SlotProfileCache(
+    val slotId: String,
+    val detectedName: String = "",
+    val avatarUrl: String = "",
+    val updatedAt: Long = 0L
 )
 
 @Serializable

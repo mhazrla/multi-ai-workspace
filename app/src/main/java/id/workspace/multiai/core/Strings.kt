@@ -176,4 +176,6 @@ object Strings {
     fun reload(lang: AppLanguage) = tr(lang, "Muat ulang", "Reload")
     fun backToDashboard(lang: AppLanguage) = tr(lang, "Dashboard", "Dashboard")
     fun closeAndFreeRam(lang: AppLanguage) = tr(lang, "Tutup & Bebas RAM", "Close & Free RAM")
+    fun tagMember(lang: AppLanguage) = tr(lang, "Tag anggota", "Tag member")
+    fun setSlotTag(lang: AppLanguage) = tr(lang, "Atur Tag / Divisi", "Set Tag / Division")
 }

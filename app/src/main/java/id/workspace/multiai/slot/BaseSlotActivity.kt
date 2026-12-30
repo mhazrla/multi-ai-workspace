@@ -94,6 +94,7 @@ import id.workspace.multiai.core.PoolLease
 import id.workspace.multiai.core.PoolManager
 import id.workspace.multiai.core.ProxyConfig
 import id.workspace.multiai.core.ProxyProtocol
+import id.workspace.multiai.core.SlotProfileCache
 import id.workspace.multiai.core.SlotUsageEstimate
 import id.workspace.multiai.core.Strings
 import id.workspace.multiai.core.WorkspaceStore
@@ -517,6 +518,56 @@ abstract class BaseSlotActivity : ComponentActivity() {
         )
     }
 
+    private fun handleProfileMessage(raw: String) {
+        val obj = runCatching { Json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return
+        val detectedName = obj["name"]?.jsonPrimitive?.content.orEmpty().trim()
+        val avatarUrl = obj["avatarUrl"]?.jsonPrimitive?.content.orEmpty().trim()
+        if (detectedName.isBlank() && avatarUrl.isBlank()) return
+
+        val existing = WorkspaceStore.readAllSlotProfiles(this)[slotId]
+        val finalName = detectedName.ifBlank { existing?.detectedName.orEmpty() }
+        val finalAvatar = avatarUrl.ifBlank { existing?.avatarUrl.orEmpty() }
+
+        WorkspaceStore.writeSlotProfile(
+            this,
+            SlotProfileCache(
+                slotId = slotId,
+                detectedName = finalName,
+                avatarUrl = finalAvatar,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+
+        val avatarOut = WorkspaceStore.avatarFile(this, slotId)
+        val urlChanged = finalAvatar.isNotBlank() && finalAvatar != existing?.avatarUrl
+        if (finalAvatar.startsWith("https://") && (!avatarOut.exists() || urlChanged)) {
+            val cookie = CookieManager.getInstance().getCookie(finalAvatar)
+            val ua = buildUserAgent(desktopModeState.value)
+            lifecycleScope.launch(Dispatchers.IO) {
+                runCatching {
+                    val req = Request.Builder()
+                        .url(finalAvatar)
+                        .header("User-Agent", ua)
+                        .apply { if (!cookie.isNullOrBlank()) header("Cookie", cookie) }
+                        .build()
+                    downloadHttpClient.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val bytes = resp.body?.bytes()
+                            if (bytes != null && bytes.size in 100..1_048_576) {
+                                val tmp = File(avatarOut.parentFile, "${avatarOut.name}.tmp")
+                                tmp.writeBytes(bytes)
+                                if (!tmp.renameTo(avatarOut)) {
+                                    avatarOut.writeBytes(bytes)
+                                    tmp.delete()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     override fun onDestroy() {
         runCatching { unregisterReceiver(closePoolReceiver) }
         runCatching { webView.destroy() }
@@ -564,6 +615,7 @@ abstract class BaseSlotActivity : ComponentActivity() {
         if (webViewDir.exists()) {
             webViewDir.deleteRecursively()
         }
+        WorkspaceStore.clearSlotProfile(this, targetSlotId)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -606,6 +658,14 @@ abstract class BaseSlotActivity : ComponentActivity() {
             ) { _, message, sourceOrigin, _, _ ->
                 if (!AiProvider.isProviderOrigin(provider, sourceOrigin.host)) return@addWebMessageListener
                 handleUsageMessage(message.data ?: return@addWebMessageListener)
+            }
+            WebViewCompat.addWebMessageListener(
+                wv,
+                "WorkspaceProfileBridge",
+                provider.originRules
+            ) { _, message, sourceOrigin, _, _ ->
+                if (!AiProvider.isProviderOrigin(provider, sourceOrigin.host)) return@addWebMessageListener
+                handleProfileMessage(message.data ?: return@addWebMessageListener)
             }
         }
 
@@ -676,6 +736,10 @@ abstract class BaseSlotActivity : ComponentActivity() {
                 if (AiProvider.isProviderOrigin(provider, host)) {
                     view?.evaluateJavascript(BLOB_HOOK_JS, null)
                     view?.evaluateJavascript(USAGE_PROBE_JS, null)
+                    view?.evaluateJavascript(PROFILE_PROBE_JS, null)
+                    view?.postDelayed({
+                        view.evaluateJavascript(PROFILE_PROBE_JS, null)
+                    }, 2500L)
                     activeBroadcastPrompt.value?.let { prompt ->
                         injectBroadcastPrompt(prompt)
                     }
@@ -1145,6 +1209,55 @@ abstract class BaseSlotActivity : ComponentActivity() {
                   usage: pctMatch ? pctMatch[1] : '',
                   reset: resetMatch ? resetMatch[1] : ''
                 }));
+              } catch (_) {}
+            })();
+        """
+
+        private const val PROFILE_PROBE_JS = """
+            (function() {
+              if (!window.WorkspaceProfileBridge) return;
+              try {
+                let bestImg = '';
+                let bestScore = -1;
+                const imgs = Array.from(document.querySelectorAll('img'));
+                for (const img of imgs) {
+                  const src = img.currentSrc || img.src || '';
+                  if (!src.startsWith('https://')) continue;
+                  const rect = img.getBoundingClientRect();
+                  if (rect.width < 18 || rect.height < 18 || rect.width > 120) continue;
+                  let score = 0;
+                  const meta = ((img.alt || '') + ' ' + (img.className || '') + ' ' + (img.getAttribute('aria-label') || '')).toLowerCase();
+                  if (meta.includes('avatar') || meta.includes('profile') || meta.includes('user') || meta.includes('account')) score += 5;
+                  if (src.includes('avatar') || src.includes('googleusercontent') || src.includes('gravatar') || src.includes('profile') || src.includes('fbcdn')) score += 4;
+                  if (rect.top < 120 || rect.bottom > window.innerHeight - 140) score += 2;
+                  if (Math.abs(rect.width - rect.height) <= 4) score += 2;
+                  if (score > bestScore) { bestScore = score; bestImg = src; }
+                }
+
+                let bestName = '';
+                const selectors = [
+                  '[data-testid*="profile"]',
+                  '[data-testid*="user"]',
+                  'button[aria-label*="Account"]',
+                  'button[aria-label*="Profile"]',
+                  'header img[alt]',
+                  'nav img[alt]'
+                ];
+                for (const sel of selectors) {
+                  const el = document.querySelector(sel);
+                  if (!el) continue;
+                  const cand = (el.getAttribute('alt') || el.getAttribute('aria-label') || el.innerText || '').trim();
+                  if (cand && cand.length >= 2 && cand.length <= 40 && !/^(profile|avatar|account|menu|settings)$/i.test(cand)) {
+                    bestName = cand.split('\n')[0].trim();
+                    break;
+                  }
+                }
+                if (bestScore >= 4 || bestName) {
+                  window.WorkspaceProfileBridge.postMessage(JSON.stringify({
+                    name: bestName,
+                    avatarUrl: bestScore >= 4 ? bestImg : ''
+                  }));
+                }
               } catch (_) {}
             })();
         """

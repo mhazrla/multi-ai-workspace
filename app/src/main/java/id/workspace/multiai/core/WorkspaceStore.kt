@@ -205,4 +205,30 @@ object WorkspaceStore {
         f.delete()
         return parsed
     }
+
+    fun avatarFile(context: Context, slotId: String): File {
+        val safeId = slotId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+        return File(runtimeDir(context), "avatar_$safeId.jpg")
+    }
+
+    fun writeSlotProfile(context: Context, profile: SlotProfileCache) {
+        val safeId = profile.slotId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+        val file = File(runtimeDir(context), "profile_$safeId.json")
+        writeAtomic(file, json.encodeToString(profile))
+    }
+
+    fun readAllSlotProfiles(context: Context): Map<String, SlotProfileCache> {
+        val dir = runtimeDir(context)
+        val files = dir.listFiles { _, name -> name.startsWith("profile_") && name.endsWith(".json") }
+            ?: return emptyMap()
+        return files.mapNotNull { f ->
+            runCatching { json.decodeFromString<SlotProfileCache>(f.readText()) }.getOrNull()
+        }.associateBy { it.slotId }
+    }
+
+    fun clearSlotProfile(context: Context, slotId: String) {
+        val safeId = slotId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+        File(runtimeDir(context), "profile_$safeId.json").delete()
+        avatarFile(context, slotId).delete()
+    }
 }

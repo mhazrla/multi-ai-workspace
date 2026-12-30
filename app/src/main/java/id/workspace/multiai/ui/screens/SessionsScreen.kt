@@ -34,7 +34,9 @@ import androidx.compose.ui.unit.sp
 import id.workspace.multiai.core.AiProvider
 import id.workspace.multiai.core.AppLanguage
 import id.workspace.multiai.core.PoolLease
+import id.workspace.multiai.core.SlotProfileCache
 import id.workspace.multiai.core.Strings
+import id.workspace.multiai.ui.components.SlotAvatar
 import kotlin.math.abs
 
 private val SessionAvatarColors = listOf(
@@ -50,6 +52,7 @@ private val SessionAvatarColors = listOf(
 fun SessionsScreen(
     lang: AppLanguage,
     liveLeases: List<PoolLease>,
+    profiles: Map<String, SlotProfileCache>,
     onFreePool: (Int) -> Unit,
     onCloseAll: () -> Unit
 ) {
@@ -111,7 +114,8 @@ fun SessionsScreen(
                     Column {
                         liveLeases.forEachIndexed { idx, lease ->
                             val provider = AiProvider.fromId(lease.providerId)
-                            val avatarColor = SessionAvatarColors[abs(lease.slotId.hashCode()) % SessionAvatarColors.size]
+                            val prof = profiles[lease.slotId]
+                            val displayName = prof?.detectedName?.ifBlank { lease.slotName } ?: lease.slotName
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -123,24 +127,17 @@ fun SessionsScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier.weight(1f)
                                 ) {
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier
-                                            .size(32.dp)
-                                            .clip(CircleShape)
-                                            .background(avatarColor)
-                                    ) {
-                                        Text(
-                                            text = lease.slotName.firstOrNull()?.uppercaseChar()?.toString() ?: "?",
-                                            color = Color.White,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
+                                    SlotAvatar(
+                                        slotId = lease.slotId,
+                                        displayName = displayName,
+                                        colorIndex = abs(lease.slotId.hashCode()),
+                                        size = 32.dp,
+                                        avatarUpdatedAt = prof?.updatedAt ?: 0L
+                                    )
                                     Spacer(Modifier.width(10.dp))
                                     Column {
                                         Text(
-                                            text = lease.slotName,
+                                            text = displayName,
                                             style = MaterialTheme.typography.bodyMedium,
                                             fontWeight = FontWeight.SemiBold,
                                             maxLines = 1,

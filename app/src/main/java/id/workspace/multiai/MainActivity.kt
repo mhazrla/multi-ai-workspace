@@ -56,6 +56,7 @@ import id.workspace.multiai.core.NetworkUtils
 import id.workspace.multiai.core.PoolLease
 import id.workspace.multiai.core.PoolManager
 import id.workspace.multiai.core.SecureVault
+import id.workspace.multiai.core.SlotProfileCache
 import id.workspace.multiai.core.SlotUsageEstimate
 import id.workspace.multiai.core.Strings
 import id.workspace.multiai.core.TalkClient
@@ -111,6 +112,7 @@ class MainActivity : ComponentActivity() {
             var liveLeases by remember { mutableStateOf<List<PoolLease>>(emptyList()) }
             var downloads by remember { mutableStateOf<List<DownloadEntry>>(emptyList()) }
             var usages by remember { mutableStateOf<Map<String, SlotUsageEstimate>>(emptyMap()) }
+            var profiles by remember { mutableStateOf<Map<String, SlotProfileCache>>(emptyMap()) }
             var currentTab by remember { mutableIntStateOf(0) }
             var subScreen by remember { mutableStateOf(SubScreen.NONE) }
             var inTalkChatRoom by remember { mutableStateOf(false) }
@@ -135,6 +137,7 @@ class MainActivity : ComponentActivity() {
                     liveLeases = WorkspaceStore.readAllPoolLeases(this@MainActivity)
                     downloads = WorkspaceStore.readDownloads(this@MainActivity)
                     usages = WorkspaceStore.readAllSlotUsages(this@MainActivity)
+                    profiles = WorkspaceStore.readAllSlotProfiles(this@MainActivity)
 
                     // Advance Assisted Broadcast queue when current slot returns a step result
                     val q = broadcastQueue
@@ -395,6 +398,7 @@ class MainActivity : ComponentActivity() {
                                 0 -> AccountsScreen(
                                     settings = settings,
                                     slots = slots,
+                                    profiles = profiles,
                                     liveLeases = liveLeases,
                                     onSelectProvider = { p ->
                                         scope.launch {
@@ -425,12 +429,21 @@ class MainActivity : ComponentActivity() {
                                         }
                                     },
                                     onOpenSlot = { slot ->
-                                        PoolManager.openSlot(this@MainActivity, slot, settings)
+                                        val prof = profiles[slot.slotId]
+                                        val effName = if (slot.customRenamed) slot.name else (prof?.detectedName?.ifBlank { slot.name } ?: slot.name)
+                                        PoolManager.openSlot(this@MainActivity, slot.copy(name = effName), settings)
                                     },
                                     onRenameSlot = { slot, newName ->
                                         scope.launch {
                                             WorkspaceStore.updateSlot(this@MainActivity, slot.slotId) {
-                                                it.copy(name = newName)
+                                                it.copy(name = newName, customRenamed = true)
+                                            }
+                                        }
+                                    },
+                                    onUpdateSlotTag = { slot, newTag ->
+                                        scope.launch {
+                                            WorkspaceStore.updateSlot(this@MainActivity, slot.slotId) {
+                                                it.copy(tag = newTag)
                                             }
                                         }
                                     },
@@ -468,12 +481,14 @@ class MainActivity : ComponentActivity() {
                                         liveLeases.firstOrNull { it.slotId == slot.slotId }?.let {
                                             PoolManager.closePoolProcess(this@MainActivity, it.poolIndex)
                                         }
+                                        WorkspaceStore.clearSlotProfile(this@MainActivity, slot.slotId)
                                         PoolManager.openSlot(this@MainActivity, slot, settings, resetData = true)
                                     },
                                     onRemoveSlot = { slot ->
                                         liveLeases.firstOrNull { it.slotId == slot.slotId }?.let {
                                             PoolManager.closePoolProcess(this@MainActivity, it.poolIndex)
                                         }
+                                        WorkspaceStore.clearSlotProfile(this@MainActivity, slot.slotId)
                                         scope.launch {
                                             WorkspaceStore.removeSlot(this@MainActivity, slot.slotId)
                                         }
@@ -482,6 +497,8 @@ class MainActivity : ComponentActivity() {
 
                                 1 -> TalkScreen(
                                     settings = settings,
+                                    slots = slots,
+                                    profiles = profiles,
                                     onOpenSettings = { currentTab = 4 },
                                     onInChatRoomChanged = { inRoom -> inTalkChatRoom = inRoom }
                                 )
@@ -489,6 +506,7 @@ class MainActivity : ComponentActivity() {
                                 2 -> MonitorScreen(
                                     lang = lang,
                                     slots = slots,
+                                    profiles = profiles,
                                     liveLeases = liveLeases,
                                     usages = usages,
                                     downloads = downloads,
@@ -501,6 +519,7 @@ class MainActivity : ComponentActivity() {
                                 3 -> SessionsScreen(
                                     lang = lang,
                                     liveLeases = liveLeases,
+                                    profiles = profiles,
                                     onFreePool = { poolIdx ->
                                         PoolManager.closePoolProcess(this@MainActivity, poolIdx)
                                     },
