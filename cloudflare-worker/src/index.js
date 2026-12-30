@@ -247,6 +247,100 @@ async function touchLastSeen(env, actor) {
     .run();
 }
 
+
+// --- WebSocket fan-out (Durable Object, hibernation) ---
+// D1 tetap sumber kebenaran; TalkRoom hanya meneruskan event ke koneksi hidup.
+export class TalkRoom {
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+    try {
+      this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
+    } catch {}
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+
+    if (request.method === 'POST' && url.pathname === '/ticket') {
+      const body = await request.json().catch(() => ({}));
+      if (!body.hash || !body.exp) return json({ ok: false, error: 'bad ticket' }, 400);
+      await this.ctx.storage.put(`ticket:${body.hash}`, {
+        name: String(body.name || 'Member'),
+        role: String(body.role || 'member'),
+        room: String(body.room || 'utama'),
+        exp: Number(body.exp),
+      });
+      return json({ ok: true });
+    }
+
+    if (request.method === 'POST' && url.pathname === '/broadcast') {
+      const event = await request.json().catch(() => null);
+      if (!event) return json({ ok: false, error: 'bad event' }, 400);
+      const text = JSON.stringify(event);
+      let sent = 0;
+      for (const ws of this.ctx.getWebSockets()) {
+        try {
+          ws.send(text);
+          sent++;
+        } catch {
+          try { ws.close(1011, 'send failed'); } catch {}
+        }
+      }
+      return json({ ok: true, sent });
+    }
+
+    if (url.pathname === '/ws') {
+      if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
+        return json({ ok: false, error: 'websocket upgrade required' }, 426);
+      }
+      const hash = request.headers.get('x-ticket-hash') || '';
+      const key = `ticket:${hash}`;
+      const ticket = hash ? await this.ctx.storage.get(key) : null;
+      if (!ticket || Number(ticket.exp) < Date.now()) {
+        if (ticket) await this.ctx.storage.delete(key);
+        return json({ ok: false, error: 'invalid or expired ticket' }, 401);
+      }
+      await this.ctx.storage.delete(key); // sekali pakai
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      this.ctx.acceptWebSocket(server);
+      server.serializeAttachment({ name: ticket.name, role: ticket.role, room: ticket.room });
+      server.send(JSON.stringify({ type: 'hello', name: ticket.name, room: ticket.room }));
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    return json({ ok: false, error: 'Not found' }, 404);
+  }
+
+  async webSocketMessage(ws, message) {
+    if (message === 'ping') {
+      try { ws.send('pong'); } catch {}
+    }
+  }
+
+  async webSocketClose() {}
+  async webSocketError() {}
+}
+
+function talkRoomStub(env, room) {
+  if (!env.TALK_ROOM) return null;
+  return env.TALK_ROOM.get(env.TALK_ROOM.idFromName(String(room || 'utama')));
+}
+
+function broadcastEvent(env, ctx, room, event) {
+  const stub = talkRoomStub(env, room);
+  if (!stub) return;
+  const p = stub
+    .fetch('https://talk-room/broadcast', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(event),
+    })
+    .catch(() => {});
+  if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p);
+}
+
 export default {
   async fetch(request, env, ctx) {
     if (request.method === 'OPTIONS') {
@@ -266,9 +360,43 @@ export default {
       return json({ ok: true, ip, country });
     }
 
+
+    // --- GET /ws?room=utama&ticket=... (auth tiket di Durable Object) ---
+    if (request.method === 'GET' && path === '/ws') {
+      const room = String(url.searchParams.get('room') || 'utama');
+      const ticket = String(url.searchParams.get('ticket') || '');
+      const stub = talkRoomStub(env, room);
+      if (!stub) return json({ ok: false, error: 'websocket not configured' }, 503);
+      if (!ticket) return json({ ok: false, error: 'ticket required' }, 401);
+      const hash = await sha256Hex(ticket);
+      const headers = new Headers(request.headers);
+      headers.set('x-ticket-hash', hash);
+      return stub.fetch(new Request('https://talk-room/ws', { method: 'GET', headers }));
+    }
+
     const actor = await authenticate(request, env);
     if (!actor) {
       return json({ ok: false, error: 'Unauthorized' }, 401);
+    }
+
+
+    // --- POST /ws-ticket (tiket WebSocket sekali pakai, 60 detik) ---
+    if (request.method === 'POST' && path === '/ws-ticket') {
+      const { body } = await readBoundedJson(request);
+      const room = String(body.room || 'utama');
+      const name = actor.isLegacyRoomToken ? String(body.name || 'Admin') : actor.name;
+      const stub = talkRoomStub(env, room);
+      if (!stub) return json({ ok: false, error: 'websocket not configured' }, 503);
+      const ticket = `${crypto.randomUUID()}.${crypto.randomUUID()}`;
+      const hash = await sha256Hex(ticket);
+      const exp = Date.now() + 60_000;
+      const res = await stub.fetch('https://talk-room/ticket', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ hash, name, role: actor.role, room, exp }),
+      });
+      if (!res.ok) return json({ ok: false, error: 'ticket failed' }, 502);
+      return json({ ok: true, ticket, room, name, expires_at: new Date(exp).toISOString() });
     }
 
     // --- GET /fingerprint (cheap poll + auto last_seen) ---
@@ -362,6 +490,7 @@ export default {
       const inserted = await env.DB.prepare('SELECT * FROM messages WHERE id = ?')
         .bind(res.meta.last_row_id)
         .first();
+      broadcastEvent(env, ctx, room, { type: 'message', room, rev, message: inserted });
       if (ctx && typeof ctx.waitUntil === 'function') {
         ctx.waitUntil(sendFcmPushForMessage(env, sender, room, text));
       }
@@ -400,6 +529,7 @@ export default {
         .bind(msgId)
         .all();
 
+      broadcastEvent(env, ctx, 'utama', { type: 'change', kind: 'vote', rev });
       return json({ ok: true, message_id: msgId, votes: allVotes.results || [], rev });
     }
 
@@ -439,6 +569,7 @@ export default {
         .bind(JSON.stringify(payload), rev, nowIso(), msgId)
         .run();
 
+      broadcastEvent(env, ctx, 'utama', { type: 'change', kind: 'approve', rev });
       return json({ ok: true, message_id: msgId, status: decision, rev });
     }
 
@@ -486,6 +617,7 @@ export default {
       await env.DB.prepare('UPDATE messages SET pinned = ?, rev = ?, updated_at = ? WHERE id = ?')
         .bind(pinned, rev, nowIso(), msgId)
         .run();
+      broadcastEvent(env, ctx, 'utama', { type: 'change', kind: 'pin', rev });
       return json({ ok: true, pinned: pinned === 1, rev });
     }
 
@@ -502,6 +634,7 @@ export default {
       await env.DB.prepare("UPDATE messages SET deleted = 1, text = '', rev = ?, updated_at = ? WHERE id = ?")
         .bind(rev, nowIso(), msgId)
         .run();
+      broadcastEvent(env, ctx, 'utama', { type: 'change', kind: 'recall', rev });
       return json({ ok: true, deleted: true, rev });
     }
 
@@ -577,6 +710,7 @@ export default {
       )
         .bind(name, role, divisi, statusKind, statusText, now, now, JSON.stringify(body), rev, now, now)
         .run();
+      broadcastEvent(env, ctx, 'utama', { type: 'change', kind: 'member', rev });
       return json({ ok: true, name, rev });
     }
 
@@ -611,6 +745,7 @@ export default {
       )
         .bind(id, title, status, owner, note, JSON.stringify(body), rev, now, now)
         .run();
+      broadcastEvent(env, ctx, 'utama', { type: 'change', kind: 'stok', rev });
       return json({ ok: true, id, rev });
     }
     const stokDelMatch = path.match(/^\/stok\/([^/]+)$/);

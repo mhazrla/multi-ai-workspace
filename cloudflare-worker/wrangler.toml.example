@@ -7,3 +7,11 @@ binding = "DB"
 database_name = "slotra-talk"
 database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 migrations_dir = "migrations"
+
+[[durable_objects.bindings]]
+name = "TALK_ROOM"
+class_name = "TalkRoom"
+
+[[migrations]]
+tag = "v1-talk-room"
+new_sqlite_classes = ["TalkRoom"]

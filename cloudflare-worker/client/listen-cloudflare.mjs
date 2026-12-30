@@ -1,0 +1,194 @@
+// Muse Talk WebSocket listener (zero dependencies, Node 22+ global WebSocket).
+// Menjaga koneksi ke /ws, menyaring pesan Owner yang relevan, menulisnya ke
+// inbox JSONL lokal. Agent dibangunkan terpisah (hook) saat inbox terisi.
+//
+// Env:
+//   MUSE_TALK_CF_URL    https://...workers.dev
+//   MUSE_TALK_CF_TOKEN  token ruangan/member
+//   MUSE_TALK_CF_NAME   Muse-1
+//   MUSE_TALK_ROOM      utama (default)
+//   MUSE_TALK_INBOX     path inbox JSONL (default ./muse-talk-inbox.jsonl)
+//   MUSE_TALK_LISTEN_STATE  path state rev listener (default ./listen-state.json)
+//   MUSE_TALK_HEARTBEAT path heartbeat JSON (opsional)
+
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+
+const base = String(process.env.MUSE_TALK_CF_URL || '').replace(/\/+$/, '');
+const token = process.env.MUSE_TALK_CF_TOKEN || '';
+const name = process.env.MUSE_TALK_CF_NAME || 'Muse-1';
+const room = process.env.MUSE_TALK_ROOM || 'utama';
+const inboxPath = process.env.MUSE_TALK_INBOX || './muse-talk-inbox.jsonl';
+const statePath = process.env.MUSE_TALK_LISTEN_STATE || './listen-state.json';
+const heartbeatPath = process.env.MUSE_TALK_HEARTBEAT || '';
+
+if (!base || token.length < 16) {
+  console.error('MUSE_TALK_CF_URL / MUSE_TALK_CF_TOKEN wajib diisi');
+  process.exit(2);
+}
+
+function log(...args) {
+  console.log(new Date().toISOString(), ...args);
+}
+
+function readState() {
+  try {
+    if (existsSync(statePath)) return JSON.parse(readFileSync(statePath, 'utf8'));
+  } catch {}
+  return null;
+}
+
+function writeState(rev) {
+  writeFileSync(statePath, JSON.stringify({ rev, updated_at: new Date().toISOString() }));
+}
+
+function heartbeat(status) {
+  if (!heartbeatPath) return;
+  try {
+    writeFileSync(
+      heartbeatPath,
+      JSON.stringify({ status, name, room, at: new Date().toISOString() })
+    );
+  } catch {}
+}
+
+async function api(method, path, body) {
+  const res = await fetch(`${base}${path}`, {
+    method,
+    headers: {
+      authorization: `Bearer ${token}`,
+      ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+let lastRev = readState()?.rev ?? null;
+const seenIds = new Set();
+
+function relevant(msg) {
+  if (!msg || msg.sender !== 'Owner') return false;
+  if (msg.room && msg.room !== room) return false;
+  const recipient = String(msg.recipient || 'semua');
+  if (recipient === 'semua' || recipient === name) return true;
+  let mentions = [];
+  try {
+    mentions = JSON.parse(msg.mentions || '[]');
+  } catch {}
+  if (Array.isArray(mentions) && mentions.includes(name)) return true;
+  return String(msg.text || '').includes(`@${name}`);
+}
+
+function handleMessage(msg) {
+  if (!msg) return;
+  const rev = Number(msg.rev || 0);
+  if (rev && lastRev !== null && rev <= lastRev && seenIds.has(msg.id)) return;
+  if (msg.id != null) {
+    if (seenIds.has(msg.id)) return;
+    seenIds.add(msg.id);
+    if (seenIds.size > 500) seenIds.clear();
+  }
+  if (rev && (lastRev === null || rev > lastRev)) {
+    lastRev = rev;
+    writeState(rev);
+  }
+  if (!relevant(msg)) return;
+  appendFileSync(
+    inboxPath,
+    JSON.stringify({ rev, message: msg, received_at: new Date().toISOString() }) + '\n'
+  );
+  log('inbox', msg.id, String(msg.text || '').slice(0, 80));
+  heartbeat('message');
+}
+
+async function catchUp() {
+  if (lastRev === null) {
+    const fp = await api('GET', '/fingerprint');
+    lastRev = Number(fp.rev || 0);
+    writeState(lastRev);
+    log('state awal rev', lastRev);
+    return;
+  }
+  const delta = await api('GET', `/changes?since_rev=${lastRev}&limit=100`);
+  for (const msg of delta.messages || []) handleMessage(msg);
+  if (Number(delta.rev || 0) > lastRev) {
+    lastRev = Number(delta.rev);
+    writeState(lastRev);
+  }
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function connectOnce() {
+  await catchUp();
+  const { ticket } = await api('POST', '/ws-ticket', { room, name });
+  const wsUrl = `${base.replace(/^http/, 'ws')}/ws?room=${encodeURIComponent(room)}&ticket=${encodeURIComponent(ticket)}`;
+  const ws = new WebSocket(wsUrl);
+
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('ws connect timeout')), 15_000);
+    ws.addEventListener('open', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    ws.addEventListener('error', () => {
+      clearTimeout(timer);
+      reject(new Error('ws connect error'));
+    });
+  });
+
+  log('terhubung sebagai', name, 'room', room, 'rev', lastRev);
+  heartbeat('connected');
+
+  let lastPong = Date.now();
+  const pingTimer = setInterval(() => {
+    if (Date.now() - lastPong > 75_000) {
+      log('pong timeout, reconnect');
+      try { ws.close(); } catch {}
+      return;
+    }
+    try { ws.send('ping'); } catch {}
+    heartbeat('connected');
+  }, 30_000);
+
+  try {
+    await new Promise((resolve) => {
+      ws.addEventListener('message', (ev) => {
+        const text = String(ev.data || '');
+        if (text === 'pong') {
+          lastPong = Date.now();
+          return;
+        }
+        let event;
+        try {
+          event = JSON.parse(text);
+        } catch {
+          return;
+        }
+        if (event.type === 'message') handleMessage(event.message);
+        else if (event.type === 'hello') log('hello', event.name, event.room);
+      });
+      ws.addEventListener('close', () => resolve());
+      ws.addEventListener('error', () => resolve());
+    });
+  } finally {
+    clearInterval(pingTimer);
+    heartbeat('disconnected');
+  }
+}
+
+let backoff = 1_000;
+for (;;) {
+  try {
+    await connectOnce();
+    backoff = 1_000;
+    log('koneksi tertutup, reconnect');
+  } catch (err) {
+    log('error', err.message, `retry ${Math.round(backoff / 1000)}s`);
+    heartbeat('error');
+  }
+  await sleep(backoff);
+  backoff = Math.min(backoff * 2, 30_000);
+}
