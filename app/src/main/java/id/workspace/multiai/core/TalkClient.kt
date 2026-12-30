@@ -247,4 +247,22 @@ object TalkClient {
                 Unit
             }
         }
+
+    suspend fun upsertMember(
+        workerUrl: String,
+        token: String,
+        name: String,
+        role: String,
+        divisi: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val obj = buildJsonObject {
+                put("name", name)
+                put("role", role)
+                put("divisi", divisi)
+            }
+            executeJson("POST", "${cleanBase(workerUrl)}/members", token, json.encodeToString(obj))
+            Unit
+        }
+    }
 }

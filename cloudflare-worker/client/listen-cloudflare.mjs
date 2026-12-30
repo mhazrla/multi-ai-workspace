@@ -12,6 +12,7 @@
 //   MUSE_TALK_LISTEN_STATE  path state rev listener (default ./listen-state.json)
 //   MUSE_TALK_HEARTBEAT path heartbeat JSON (opsional)
 //   MUSE_TALK_OWNER_NAMES daftar nama pengirim Owner/Admin dipisah koma (default Owner,Admin)
+//   MUSE_TALK_DIVISI    tag/divisi agen ini (opsional, otomatis sinkron dari /members jika kosong)
 
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 
@@ -30,6 +31,31 @@ const ownerNames = new Set(
     .filter(Boolean)
 );
 const myNameLower = name.trim().toLowerCase();
+const explicitDivisi = String(process.env.MUSE_TALK_DIVISI || '').trim();
+let myDivisiRaw = explicitDivisi;
+
+function getMyDivisiTags() {
+  const tags = new Set();
+  for (const part of String(myDivisiRaw || '').split(',')) {
+    const trimmed = part.trim().toLowerCase();
+    if (!trimmed) continue;
+    tags.add(trimmed);
+    tags.add(trimmed.replace(/\s+/g, '-'));
+  }
+  return tags;
+}
+
+function syncMyDivisi(membersList) {
+  if (explicitDivisi || !Array.isArray(membersList)) return;
+  const me = membersList.find((m) => String(m?.name || '').trim().toLowerCase() === myNameLower);
+  if (me && typeof me.divisi === 'string') {
+    const next = me.divisi.trim();
+    if (next !== myDivisiRaw) {
+      myDivisiRaw = next;
+      log('divisi aktif:', myDivisiRaw || '(kosong)');
+    }
+  }
+}
 
 if (!base || token.length < 16) {
   console.error('MUSE_TALK_CF_URL / MUSE_TALK_CF_TOKEN wajib diisi');
@@ -85,8 +111,9 @@ function relevant(msg, targetRoom) {
   if (msg.room && msg.room !== targetRoom) return false;
 
   const recipientLower = String(msg.recipient || 'semua').trim().toLowerCase();
+  const divisiTags = getMyDivisiTags();
   if (recipientLower && recipientLower !== 'semua' && recipientLower !== 'all') {
-    return recipientLower === myNameLower;
+    return recipientLower === myNameLower || divisiTags.has(recipientLower);
   }
 
   const mentioned = new Set();
@@ -107,7 +134,11 @@ function relevant(msg, targetRoom) {
   }
 
   if (mentioned.size > 0) {
-    return mentioned.has(myNameLower) || mentioned.has('semua') || mentioned.has('all');
+    if (mentioned.has(myNameLower) || mentioned.has('semua') || mentioned.has('all')) return true;
+    for (const tag of divisiTags) {
+      if (mentioned.has(tag)) return true;
+    }
+    return false;
   }
   return true;
 }
@@ -149,6 +180,9 @@ async function catchUp(targetRoom) {
     return;
   }
   const delta = await api('GET', `/changes?since_rev=${lastRev}&limit=100`);
+  if (Array.isArray(delta.members) && delta.members.length > 0) {
+    syncMyDivisi(delta.members);
+  }
   for (const msg of delta.messages || []) {
     handleMessage(msg, msg.room || targetRoom);
   }
@@ -263,6 +297,13 @@ async function watchRoom(targetRoom) {
     await sleep(backoff);
     backoff = Math.min(backoff * 2, 30_000);
   }
+}
+
+if (!explicitDivisi) {
+  try {
+    const mRes = await api('GET', '/members');
+    syncMyDivisi(mRes.members);
+  } catch {}
 }
 
 const roomsToWatch = await resolveRooms();

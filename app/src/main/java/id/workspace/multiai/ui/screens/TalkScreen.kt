@@ -222,7 +222,12 @@ fun TalkScreen(
     var showAddStok by remember { mutableStateOf(false) }
     var showRoomDialog by remember { mutableStateOf(false) }
     var editingRoom by remember { mutableStateOf<TalkRoom?>(null) }
+    var editingMember by remember { mutableStateOf<TalkMember?>(null) }
     var stokFilter by remember { mutableStateOf("Semua") }
+
+    val memberDivisiMap = remember(members) {
+        members.associate { it.name.trim().lowercase() to it.divisi.trim() }
+    }
 
     val listState = rememberLazyListState()
 
@@ -465,6 +470,7 @@ fun TalkScreen(
                             msg = msg,
                             isOutgoing = isOutgoing,
                             sameSender = sameSender,
+                            senderDivisi = memberDivisiMap[msg.sender.trim().lowercase()].orEmpty(),
                             votes = votesMap[msg.id].orEmpty(),
                             isAdmin = cfg.role == "admin",
                             onVote = { optIdx ->
@@ -488,6 +494,12 @@ fun TalkScreen(
             val tagCandidates = remember(members, slots, profiles) {
                 val names = linkedSetOf("semua")
                 members.forEach { if (it.name.isNotBlank()) names.add(it.name) }
+                members.forEach { m ->
+                    val d = m.divisi.trim()
+                    if (d.isNotBlank() && !d.equals("Umum", ignoreCase = true)) {
+                        names.add(d.replace(" ", "-"))
+                    }
+                }
                 slots.forEach { s ->
                     val n = if (s.customRenamed) s.name else (profiles[s.slotId]?.detectedName?.ifBlank { s.name } ?: s.name)
                     if (n.isNotBlank()) names.add(n.replace(" ", "-"))
@@ -839,10 +851,14 @@ fun TalkScreen(
                     ) {
                         items(members, key = { it.name }) { m ->
                             val avatarColor = MemberAvatarPalette[abs(m.name.hashCode()) % MemberAvatarPalette.size]
+                            val displayTitle = if (m.divisi.isNotBlank()) "${m.name} (${m.divisi})" else m.name
                             Surface(
                                 shape = RoundedCornerShape(16.dp),
                                 color = MaterialTheme.colorScheme.surface,
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .clickable { editingMember = m }
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -864,9 +880,9 @@ fun TalkScreen(
                                             modifier = Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.SpaceBetween
                                         ) {
-                                            Text(m.name, style = MaterialTheme.typography.titleMedium)
+                                            Text(displayTitle, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                                             Text(
-                                                "${m.role} · ${m.divisi.ifBlank { "Umum" }}",
+                                                m.role,
                                                 style = MaterialTheme.typography.labelMedium,
                                                 color = MaterialTheme.colorScheme.primary
                                             )
@@ -875,7 +891,7 @@ fun TalkScreen(
                                             Text(m.statusText, style = MaterialTheme.typography.bodyMedium)
                                         }
                                         Text(
-                                            text = "Terakhir cek: ${formatIsoToLocalDateTime(m.lastSeen)}",
+                                            text = "Terakhir cek: ${formatIsoToLocalDateTime(m.lastSeen)} · Ketuk atur tag",
                                             style = MaterialTheme.typography.labelMedium,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -1142,6 +1158,62 @@ fun TalkScreen(
             }
         )
     }
+
+    editingMember?.let { member ->
+        var divisiText by remember(member) { mutableStateOf(member.divisi) }
+        val divisiPresets = listOf("Konten", "Teknis", "Riset", "Marketing", "Umum")
+        AlertDialog(
+            onDismissRequest = { editingMember = null },
+            title = { Text(Strings.tr(lang, "Tag / Divisi · ${member.name}", "Tag / Division · ${member.name}")) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = divisiText,
+                        onValueChange = { divisiText = it },
+                        label = { Text(Strings.tr(lang, "Nama Tag / Divisi", "Tag / Division")) },
+                        placeholder = { Text("Konten / Teknis / Riset") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        divisiPresets.forEach { preset ->
+                            FilterChip(
+                                selected = divisiText.equals(preset, ignoreCase = true),
+                                onClick = { divisiText = preset },
+                                label = { Text(preset) }
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val nextDivisi = divisiText.trim()
+                        scope.launch {
+                            TalkClient.upsertMember(
+                                cfg.workerUrl,
+                                token,
+                                member.name,
+                                member.role,
+                                nextDivisi
+                            )
+                            syncOnce(skipFingerprint = true)
+                        }
+                        editingMember = null
+                    }
+                ) {
+                    Text(Strings.save(lang))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingMember = null }) { Text(Strings.cancel(lang)) }
+            }
+        )
+    }
 }
 
 @Composable
@@ -1149,6 +1221,7 @@ private fun WhatsAppBubble(
     msg: TalkMessage,
     isOutgoing: Boolean,
     sameSender: Boolean,
+    senderDivisi: String = "",
     votes: List<TalkVote>,
     isAdmin: Boolean,
     onVote: (Int) -> Unit,
@@ -1206,8 +1279,9 @@ private fun WhatsAppBubble(
         ) {
             Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                 if (!isOutgoing && !sameSender) {
+                    val senderLabel = if (senderDivisi.isNotBlank()) "${msg.sender} ($senderDivisi)" else msg.sender
                     Text(
-                        text = msg.sender,
+                        text = senderLabel,
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary
