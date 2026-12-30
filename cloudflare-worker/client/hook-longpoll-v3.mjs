@@ -10,7 +10,7 @@
 //   MUSE_TALK_ROOM         utama (default)
 //   MUSE_TALK_REV_STATE    path state rev (default rev-state.json)
 //   MUSE_TALK_LONGPOLL_SECS  durasi tunggu detik (default 240)
-//   MUSE_TALK_OWNER_NAMES  daftar pengirim Owner/Admin (default Owner,Admin)
+//   MUSE_TALK_IGNORE_SENDERS  daftar nama pengirim yang diabaikan (opsional, otomatis ditambah role=agent dari /members)
 //   MUSE_TALK_DIVISI       tag/divisi opsional dipisah koma (mis. Konten,Teknis)
 //   MUSE_TALK_INFLIGHT_SECS  TTL dedupe per message.id dalam detik (default 120)
 
@@ -27,19 +27,36 @@ const inFlightMs = Math.max(15, Number(process.env.MUSE_TALK_INFLIGHT_SECS || 12
 if (!base || token.length < 16) process.exit(0);
 
 const myNameLower = name.toLowerCase();
-const ownerNames = new Set(
-  String(process.env.MUSE_TALK_OWNER_NAMES || 'Owner,Admin')
-    .split(',')
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean)
-);
+const ignoredSenders = new Set([myNameLower, 'muse-1', 'muse-2', 'muse-3', 'muse-4', 'muse-5']);
+for (const s of String(process.env.MUSE_TALK_IGNORE_SENDERS || '').split(',')) {
+  const n = s.trim().toLowerCase();
+  if (n) ignoredSenders.add(n);
+}
 
+const explicitDivisi = String(process.env.MUSE_TALK_DIVISI || '').trim();
 const divisiTags = new Set();
-for (const part of String(process.env.MUSE_TALK_DIVISI || '').split(',')) {
-  const t = part.trim().toLowerCase();
-  if (!t) continue;
-  divisiTags.add(t);
-  divisiTags.add(t.replace(/\s+/g, '-'));
+function addDivisiTags(raw) {
+  for (const part of String(raw || '').split(',')) {
+    const t = part.trim().toLowerCase();
+    if (!t) continue;
+    divisiTags.add(t);
+    divisiTags.add(t.replace(/\s+/g, '-'));
+  }
+}
+addDivisiTags(explicitDivisi);
+
+function syncMembers(membersList) {
+  if (!Array.isArray(membersList)) return;
+  for (const m of membersList) {
+    const mName = String(m?.name || '').trim().toLowerCase();
+    if (!mName) continue;
+    if (String(m?.role || '').trim().toLowerCase() === 'agent' || mName === myNameLower) {
+      ignoredSenders.add(mName);
+    }
+    if (mName === myNameLower && !explicitDivisi && typeof m?.divisi === 'string') {
+      addDivisiTags(m.divisi);
+    }
+  }
 }
 
 let lastRev = 0;
@@ -95,7 +112,7 @@ async function api(method, path, body) {
 function isRelevant(msg) {
   if (!msg || Number(msg.deleted || 0) === 1) return false;
   const senderLower = String(msg.sender || '').trim().toLowerCase();
-  if (!senderLower || senderLower === myNameLower || !ownerNames.has(senderLower)) return false;
+  if (!senderLower || ignoredSenders.has(senderLower)) return false;
   if (msg.room && msg.room !== room) return false;
 
   const recipientLower = String(msg.recipient || 'semua').trim().toLowerCase();
@@ -138,6 +155,12 @@ function compactMsg(m) {
   };
 }
 
+// 0. Sinkron daftar agent & divisi dari /members (anti-loop otomatis, bebas nama Owner)
+try {
+  const mRes = await api('GET', '/members');
+  syncMembers(mRes.members);
+} catch {}
+
 // 1. Catch-up awal sebelum buka WebSocket
 try {
   if (!lastRev) {
@@ -146,6 +169,9 @@ try {
     saveRev(lastRev);
   } else {
     const delta = await api('GET', `/changes?since_rev=${lastRev}&limit=50`);
+    if (Array.isArray(delta.members) && delta.members.length > 0) {
+      syncMembers(delta.members);
+    }
     const nextRev = Number(delta.rev || lastRev);
     if (nextRev > lastRev) {
       lastRev = nextRev;
