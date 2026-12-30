@@ -37,6 +37,7 @@ object TalkClient {
         token: String? = null,
         bodyJson: String? = null
     ): String {
+        require(url.startsWith("https://")) { "Worker URL must start with https://" }
         val reqBuilder = Request.Builder().url(url)
         if (!token.isNullOrBlank()) {
             reqBuilder.header("Authorization", "Bearer $token")

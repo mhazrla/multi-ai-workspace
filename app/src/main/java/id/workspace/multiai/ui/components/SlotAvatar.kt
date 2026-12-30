@@ -1,5 +1,6 @@
 package id.workspace.multiai.ui.components
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -43,7 +44,7 @@ fun SlotAvatar(
     val bitmap = remember(slotId, avatarUpdatedAt) {
         val file = WorkspaceStore.avatarFile(context, slotId)
         if (file.exists() && file.length() > 0L) {
-            runCatching { BitmapFactory.decodeFile(file.absolutePath)?.asImageBitmap() }.getOrNull()
+            runCatching { decodeSampledBitmap(file.absolutePath, 128)?.asImageBitmap() }.getOrNull()
         } else {
             null
         }
@@ -76,4 +77,15 @@ fun SlotAvatar(
             )
         }
     }
+}
+
+private fun decodeSampledBitmap(path: String, maxDimPx: Int): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, bounds)
+    var sampleSize = 1
+    while (bounds.outWidth / sampleSize > maxDimPx || bounds.outHeight / sampleSize > maxDimPx) {
+        sampleSize *= 2
+    }
+    val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+    return BitmapFactory.decodeFile(path, opts)
 }

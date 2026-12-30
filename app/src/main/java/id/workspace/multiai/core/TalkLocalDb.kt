@@ -5,7 +5,7 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 
-class TalkLocalDb(context: Context) : SQLiteOpenHelper(context, "muse_talk_cache.db", null, 1) {
+class TalkLocalDb(context: Context) : SQLiteOpenHelper(context, "muse_talk_cache.db", null, 2) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -66,9 +66,12 @@ class TalkLocalDb(context: Context) : SQLiteOpenHelper(context, "muse_talk_cache
             """.trimIndent()
         )
         db.execSQL("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_messages_room_deleted ON messages(room, deleted, id)")
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_messages_room_deleted ON messages(room, deleted, id)")
+    }
 
     fun getLastRev(): Long {
         readableDatabase.rawQuery("SELECT value FROM meta WHERE key = 'last_rev'", null).use { c ->
@@ -172,6 +175,40 @@ class TalkLocalDb(context: Context) : SQLiteOpenHelper(context, "muse_talk_cache
             }
         }
         return list
+    }
+
+    fun getLastMessagePerRoom(): Map<String, TalkMessage> {
+        val map = mutableMapOf<String, TalkMessage>()
+        readableDatabase.rawQuery(
+            """
+            SELECT id,cid,room,sender,recipient,kind,text,reply_to,mentions,payload,pinned,deleted,rev,created_at,updated_at
+            FROM messages
+            WHERE id IN (SELECT MAX(id) FROM messages WHERE deleted = 0 GROUP BY room)
+            """.trimIndent(),
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                val msg = TalkMessage(
+                    id = c.getLong(0),
+                    cid = c.getString(1) ?: "",
+                    room = c.getString(2),
+                    sender = c.getString(3),
+                    recipient = c.getString(4),
+                    kind = c.getString(5),
+                    text = c.getString(6),
+                    replyTo = if (c.isNull(7)) null else c.getLong(7),
+                    mentions = c.getString(8),
+                    payload = c.getString(9),
+                    pinned = c.getInt(10),
+                    deleted = c.getInt(11),
+                    rev = c.getLong(12),
+                    createdAt = c.getString(13),
+                    updatedAt = c.getString(14)
+                )
+                map[msg.room] = msg
+            }
+        }
+        return map
     }
 
     fun getVotesMap(): Map<Long, List<TalkVote>> {

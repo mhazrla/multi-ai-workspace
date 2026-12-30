@@ -521,6 +521,20 @@ abstract class BaseSlotActivity : ComponentActivity() {
         )
     }
 
+    private fun isSafePublicAvatarUrl(url: String): Boolean {
+        if (!url.startsWith("https://")) return false
+        val host = Uri.parse(url).host?.lowercase()?.trim() ?: return false
+        if (host.isBlank() || host == "localhost" || host.endsWith(".local")) return false
+        if (host == "::1" || host == "[::1]" || host.startsWith("127.") || host.startsWith("10.") ||
+            host.startsWith("192.168.") || host.startsWith("169.254.") || host.startsWith("0.")
+        ) return false
+        if (host.startsWith("172.")) {
+            val second = host.split('.').getOrNull(1)?.toIntOrNull()
+            if (second != null && second in 16..31) return false
+        }
+        return true
+    }
+
     private fun handleProfileMessage(raw: String) {
         val obj = runCatching { Json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return
         val detectedName = obj["name"]?.jsonPrimitive?.content.orEmpty().trim()
@@ -563,10 +577,10 @@ abstract class BaseSlotActivity : ComponentActivity() {
                     }
                 }
             }
-        } else if (finalAvatar.startsWith("https://") && (!avatarOut.exists() || urlChanged)) {
+        } else if (isSafePublicAvatarUrl(finalAvatar) && (!avatarOut.exists() || urlChanged)) {
             val cookie = CookieManager.getInstance().getCookie(finalAvatar)
             val ua = buildUserAgent(desktopModeState.value)
-            val referer = AiProvider.fromId(providerId).homeUrl
+            val referer = provider.homeUrl
             lifecycleScope.launch(Dispatchers.IO) {
                 runCatching {
                     val req = Request.Builder()

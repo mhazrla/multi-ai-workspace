@@ -368,6 +368,11 @@ export default {
     const recallMatch = path.match(/^\/messages\/(\d+)\/recall$/);
     if (request.method === 'POST' && recallMatch) {
       const msgId = Number(recallMatch[1]);
+      const existing = await env.DB.prepare('SELECT sender FROM messages WHERE id = ?').bind(msgId).first();
+      if (!existing) return json({ ok: false, error: 'Message not found' }, 404);
+      if (actor.role !== 'admin' && existing.sender !== actor.name) {
+        return json({ ok: false, error: 'Forbidden: only sender or admin can recall' }, 403);
+      }
       const rev = await nextRev(env);
       await env.DB.prepare("UPDATE messages SET deleted = 1, text = '', rev = ?, updated_at = ? WHERE id = ?")
         .bind(rev, nowIso(), msgId)
@@ -383,9 +388,9 @@ export default {
     if (path === '/members' && request.method === 'POST') {
       const { tooLarge, body } = await readBoundedJson(request);
       if (tooLarge) return json({ ok: false, error: 'Payload too large' }, 413);
-      const name = String(body.name || actor.name).trim();
+      const name = actor.role === 'admin' ? String(body.name || actor.name).trim() : actor.name;
       if (!name) return json({ ok: false, error: 'Name required' }, 400);
-      const role = String(body.role || actor.role || 'member');
+      const role = actor.role === 'admin' ? String(body.role || actor.role || 'member') : (actor.role || 'member');
       const divisi = String(body.divisi || '');
       const statusKind = String(body.statusKind || '');
       const statusText = String(body.statusText || '');

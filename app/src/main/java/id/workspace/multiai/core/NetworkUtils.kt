@@ -87,6 +87,7 @@ object NetworkUtils {
         val viaLabel = proxy?.takeIf { it.isValid }?.shortLabel() ?: "Direct"
 
         runCatching {
+            require(url.startsWith("https://")) { "IP check URL must start with https://" }
             val client = buildOkHttpClient(proxy, plainPassword, timeoutSeconds = 15L)
             val req = Request.Builder().url(url).build()
             client.newCall(req).execute().use { resp ->

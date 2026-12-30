@@ -78,11 +78,20 @@ import id.workspace.multiai.ui.screens.SettingsScreen
 import id.workspace.multiai.ui.screens.TalkScreen
 import id.workspace.multiai.ui.theme.LocalWorkspacePalette
 import id.workspace.multiai.ui.theme.WorkspaceTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 private enum class SubScreen { NONE, BROADCAST, API_VAULT }
+
+private data class RuntimeSnapshot(
+    val leases: List<PoolLease>,
+    val downloads: List<DownloadEntry>,
+    val usages: Map<String, SlotUsageEstimate>,
+    val profiles: Map<String, SlotProfileCache>
+)
 
 class MainActivity : ComponentActivity() {
 
@@ -134,10 +143,18 @@ class MainActivity : ComponentActivity() {
 
             LaunchedEffect(Unit) {
                 while (true) {
-                    liveLeases = WorkspaceStore.readAllPoolLeases(this@MainActivity)
-                    downloads = WorkspaceStore.readDownloads(this@MainActivity)
-                    usages = WorkspaceStore.readAllSlotUsages(this@MainActivity)
-                    profiles = WorkspaceStore.readAllSlotProfiles(this@MainActivity)
+                    val snap = withContext(Dispatchers.IO) {
+                        RuntimeSnapshot(
+                            leases = WorkspaceStore.readAllPoolLeases(this@MainActivity),
+                            downloads = WorkspaceStore.readDownloads(this@MainActivity),
+                            usages = WorkspaceStore.readAllSlotUsages(this@MainActivity),
+                            profiles = WorkspaceStore.readAllSlotProfiles(this@MainActivity)
+                        )
+                    }
+                    liveLeases = snap.leases
+                    downloads = snap.downloads
+                    usages = snap.usages
+                    profiles = snap.profiles
 
                     // Advance Assisted Broadcast queue when current slot returns a step result
                     val q = broadcastQueue
@@ -171,7 +188,7 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
-                    delay(1000L)
+                    delay(if (broadcastQueue?.running == true) 1000L else 2500L)
                 }
             }
 

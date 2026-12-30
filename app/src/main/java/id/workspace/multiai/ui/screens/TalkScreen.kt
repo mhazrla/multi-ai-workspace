@@ -76,8 +76,10 @@ import id.workspace.multiai.core.TalkStokItem
 import id.workspace.multiai.core.TalkVote
 import id.workspace.multiai.ui.components.AppIcons
 import id.workspace.multiai.ui.theme.LocalWorkspacePalette
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
@@ -168,6 +170,7 @@ fun TalkScreen(
     var selectedRoom by remember { mutableStateOf("utama") }
     var viewMode by remember { mutableIntStateOf(0) } // 0: Inbox, 1: Stok, 2: Tim, 3: Active Chat Room
     var messages by remember { mutableStateOf<List<TalkMessage>>(emptyList()) }
+    var lastMessageByRoom by remember { mutableStateOf<Map<String, TalkMessage>>(emptyMap()) }
     var members by remember { mutableStateOf<List<TalkMember>>(emptyList()) }
     var stokList by remember { mutableStateOf<List<TalkStokItem>>(emptyList()) }
     var votesMap by remember { mutableStateOf<Map<Long, List<TalkVote>>>(emptyMap()) }
@@ -195,11 +198,26 @@ fun TalkScreen(
         viewMode = 0
     }
 
-    fun reloadFromDb() {
-        messages = db.getMessages(selectedRoom)
-        members = db.getMembers()
-        stokList = db.getStok()
-        votesMap = db.getVotesMap()
+    suspend fun reloadFromDb() {
+        val (msgs, roomLast, mems, stoks, votes) = withContext(Dispatchers.IO) {
+            listOf(
+                db.getMessages(selectedRoom),
+                db.getLastMessagePerRoom(),
+                db.getMembers(),
+                db.getStok(),
+                db.getVotesMap()
+            )
+        }
+        @Suppress("UNCHECKED_CAST")
+        messages = msgs as List<TalkMessage>
+        @Suppress("UNCHECKED_CAST")
+        lastMessageByRoom = roomLast as Map<String, TalkMessage>
+        @Suppress("UNCHECKED_CAST")
+        members = mems as List<TalkMember>
+        @Suppress("UNCHECKED_CAST")
+        stokList = stoks as List<TalkStokItem>
+        @Suppress("UNCHECKED_CAST")
+        votesMap = votes as Map<Long, List<TalkVote>>
     }
 
     suspend fun syncOnce() {
@@ -568,8 +586,7 @@ fun TalkScreen(
                 0 -> {
                     LazyColumn(modifier = Modifier.fillMaxSize()) {
                         items(DefaultRooms, key = { it.id }) { room ->
-                            val roomMsgs = db.getMessages(room.id)
-                            val last = roomMsgs.lastOrNull()
+                            val last = lastMessageByRoom[room.id]
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier
