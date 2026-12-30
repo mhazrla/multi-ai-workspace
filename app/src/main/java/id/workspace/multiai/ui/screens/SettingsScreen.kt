@@ -307,7 +307,7 @@ fun SettingsScreen(
                 OutlinedTextField(
                     value = text,
                     onValueChange = { text = it },
-                    placeholder = { Text("https://muse-talk-workspace.mhazrla.workers.dev/ip") },
+                    placeholder = { Text("https://your-worker.workers.dev/ip") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -364,7 +364,7 @@ fun SettingsScreen(
                         value = workerUrl,
                         onValueChange = { workerUrl = it.trim() },
                         label = { Text("Worker URL") },
-                        placeholder = { Text("https://muse-talk-workspace.mhazrla.workers.dev") },
+                        placeholder = { Text("https://your-worker.workers.dev") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )

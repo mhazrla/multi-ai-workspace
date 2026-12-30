@@ -1,9 +1,9 @@
-name = "muse-talk-workspace"
+name = "slotra-talk-worker"
 main = "src/index.js"
 compatibility_date = "2026-12-01"
 
 [[d1_databases]]
 binding = "DB"
-database_name = "muse-talk"
-database_id = "c8f45f10-d1b3-4a37-8a3a-f13b630f8d71"
+database_name = "slotra-talk"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 migrations_dir = "migrations"

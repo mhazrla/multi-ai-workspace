@@ -2,9 +2,9 @@ name: Android Build
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ slotra, main, master ]
   pull_request:
-    branches: [ main, master ]
+    branches: [ slotra, main, master ]
   workflow_dispatch:
 
 jobs:
@@ -47,11 +47,11 @@ jobs:
       - name: Upload Release APK
         uses: actions/upload-artifact@v4
         with:
-          name: MultiAiWorkspace-release
+          name: Slotra-release
           path: app/build/outputs/apk/release/*.apk
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: MultiAiWorkspace-debug
+          name: Slotra-debug
           path: app/build/outputs/apk/debug/*.apk

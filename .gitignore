@@ -10,3 +10,14 @@ keystore.properties
 .DS_Store
 node_modules/
 .wrangler/
+
+docs/
+cloudflare-worker/README.md
+cloudflare-worker/wrangler.toml
+cloudflare-worker/.dev.vars
+.env
+.env.*
+*.pem
+*.p12
+*.key
+secrets/
