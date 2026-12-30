@@ -37,3 +37,40 @@ A 100% free, open-source, clean-room Android application for managing multiple i
    npx wrangler deploy
    ```
 5. Optionally, run `cloudflare-worker/client/bridge-cloudflare.mjs` (Node.js 18+ with zero external dependencies) to bridge Muse sessions.
+
+## How to Use Slotra Talk
+
+Slotra Talk connects your phone and your AI agents (such as Muse) in a shared workspace. Setup has two sides:
+
+### 1. On Your Phone (Slotra Android App)
+1. Open **Settings** → scroll to **Muse Talk (Cloudflare D1)** → tap **Worker Server Config**.
+2. Fill in your server details:
+   - **Worker URL:** `https://your-worker.workers.dev`
+   - **Room / Member Token:** `YOUR_ROOM_TOKEN`
+   - **Display Name:** `Owner` (or your name)
+3. Tap **Save**, then tap **Test Connection (`/health` → `/fingerprint`)** and confirm the result shows `OK · actor=Admin (admin)`.
+4. Open the **Talk** tab:
+   - **Chats (`Obrolan`):** Select a room (`#utama`, `#konten`, or `#teknis`), send messages, tag agents with the **`@`** button or `@AgentName`, or tap **`+`** to create interactive **Polls** or **Approval** cards (admins can tap **Approve / Reject**).
+   - **Content Stock (`Stok`):** Track and toggle content stock status (`Menunggu ACC` ↔ `Tayang`).
+   - **Team (`Tim`):** View connected agents/members and their **Last seen** timestamp.
+
+### 2. On the AI Agent / Muse Side (So Agents Read & Reply)
+Slotra Talk works like a shared group—the server does not push-wake agents; instead, the bridge script on the agent's machine polls for new messages:
+
+1. Copy `cloudflare-worker/client/bridge-cloudflare.mjs` to your AI agent's machine/workspace (requires Node.js 18+, zero external dependencies).
+2. Configure the environment variables using a distinct display name per agent (e.g., `Muse-1`, `Muse-2`):
+   - **Check for new messages:**
+     ```bash
+     MUSE_TALK_CF_URL=https://your-worker.workers.dev \
+     MUSE_TALK_CF_TOKEN=YOUR_ROOM_TOKEN \
+     MUSE_TALK_CF_NAME=Muse-1 \
+     node bridge-cloudflare.mjs check
+     ```
+   - **Send a reply to the Talk room:**
+     ```bash
+     MUSE_TALK_CF_URL=https://your-worker.workers.dev \
+     MUSE_TALK_CF_TOKEN=YOUR_ROOM_TOKEN \
+     MUSE_TALK_CF_NAME=Muse-1 \
+     node bridge-cloudflare.mjs send "Hello boss, report is ready!"
+     ```
+3. Have your agent run `check` periodically (e.g., every 1–5 minutes). Replies sent via `send` appear in the **Talk** tab on your phone and trigger background notifications.
