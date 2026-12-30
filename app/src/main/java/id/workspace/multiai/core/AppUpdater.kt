@@ -43,9 +43,18 @@ object AppUpdater {
         runCatching {
             val cleanUrl = url.trim()
             require(cleanUrl.startsWith("https://")) { "Manifest URL must use HTTPS" }
-            val req = Request.Builder().url(cleanUrl).build()
+            val req = Request.Builder()
+                .url(cleanUrl)
+                .header("User-Agent", "Slotra-Android/${BuildConfig.VERSION_NAME}")
+                .header("Accept", "application/json, */*")
+                .build()
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                if (!resp.isSuccessful) {
+                    if (resp.code == 403 || resp.code == 404) {
+                        error("HTTP ${resp.code} (pastikan repo GitHub Public dan sudah ada Release dengan update.json)")
+                    }
+                    error("HTTP ${resp.code}")
+                }
                 val body = resp.body?.string().orEmpty()
                 json.decodeFromString<UpdateManifest>(body)
             }
@@ -69,7 +78,10 @@ object AppUpdater {
             val outFile = File(updatesDir, "update-${manifest.versionCode}.apk")
             if (outFile.exists()) outFile.delete()
 
-            val req = Request.Builder().url(manifest.apkUrl.trim()).build()
+            val req = Request.Builder()
+                .url(manifest.apkUrl.trim())
+                .header("User-Agent", "Slotra-Android/${BuildConfig.VERSION_NAME}")
+                .build()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) error("HTTP ${resp.code}")
                 val body = resp.body ?: error("Empty APK body")

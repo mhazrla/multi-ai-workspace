@@ -10,6 +10,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -55,3 +57,33 @@ jobs:
         with:
           name: Slotra-debug
           path: app/build/outputs/apk/debug/*.apk
+
+      - name: Publish GitHub Release & update.json
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK_PATH" ]; then
+            echo "Signed app-release.apk not found; skipping GitHub Release publish."
+            exit 0
+          fi
+          VER_CODE=$(grep -E 'versionCode\s*=' app/build.gradle.kts | head -n1 | sed -E 's/[^0-9]//g')
+          VER_NAME=$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          cp "$APK_PATH" Slotra-release.apk
+          SHA256=$(sha256sum Slotra-release.apk | awk '{print $1}')
+          cat <<EOF > update.json
+          {
+            "versionCode": ${VER_CODE},
+            "versionName": "${VER_NAME}",
+            "apkUrl": "https://github.com/${{ github.repository }}/releases/download/v${VER_NAME}/Slotra-release.apk",
+            "sha256": "${SHA256}",
+            "notes": "Slotra v${VER_NAME} (signed release)"
+          }
+          EOF
+          TAG="v${VER_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" Slotra-release.apk update.json --clobber
+          else
+            gh release create "$TAG" Slotra-release.apk update.json --title "Slotra ${TAG}" --notes "Automated signed release for Slotra ${TAG}" --latest
+          fi
