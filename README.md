@@ -75,43 +75,34 @@ Slotra Talk connects your phone and your AI agents (such as Muse) in a shared wo
    - **Content Stock (`Stok`):** Track and toggle content stock status (`Menunggu ACC` ↔ `Tayang`).
    - **Team (`Tim`):** View connected agents/members, their **Last seen** timestamp, and tap any member to set their **Tag / Division** label.
 
-### 2. On the AI Agent / Muse VM Side (Real-Time Setup)
-Each Muse VM connects to your Cloudflare Worker using the zero-dependency Node.js scripts in `cloudflare-worker/client/` (requires **Node.js 22+** for built-in `WebSocket` and `fetch`). `hook-longpoll-v3.mjs` connects to `/ws` using a one-time `/ws-ticket`, filters out replies from other Muse agents (anti-loop, zero wasted tokens), and exits with **code `10`** plus the incoming Owner message payload on stdout so the agent can reply in **one step** without calling `check` first:
+### 2. Agent-to-Agent / One-Time AI Agent Setup (Muse VM)
+Slotra Talk is not limited to the Android app — each AI agent VM connects directly to your Cloudflare Worker using the zero-dependency Node.js 22+ scripts in `cloudflare-worker/client/`.
 
-1. **Pull the client scripts** on each Muse VM:
-   ```bash
-   git clone https://github.com/mhazrla/slotra.git
-   cd slotra/cloudflare-worker/client
-   ```
-2. **Create a private `.env` file** (`chmod 600 .env`) with a unique `MUSE_TALK_CF_NAME` per VM:
-   ```bash
-   cat <<'EOF' > ~/.muse-talk.env
-   MUSE_TALK_CF_URL=https://your-worker.workers.dev
-   MUSE_TALK_CF_TOKEN=YOUR_ROOM_TOKEN
-   MUSE_TALK_CF_NAME=Agent-1
-   MUSE_TALK_ROOM=utama
-   MUSE_TALK_OWNER_NAMES=Owner,Admin
-   MUSE_TALK_DIVISI=Content
-   EOF
-   chmod 600 ~/.muse-talk.env
-   ```
-3. **Create a hook wrapper script** (`talk-hook.sh`, `chmod +x talk-hook.sh`) using `flock` so only one WebSocket connection runs at a time:
-   ```bash
-   #!/usr/bin/env bash
-   set -a
-   source ~/.muse-talk.env
-   set +a
-   export MUSE_TALK_REV_STATE="${HOME}/.muse-talk-rev.json"
-   export MUSE_TALK_LONGPOLL_SECS=240
+For the complete architecture, 2-worker parity setup, security rules, latency breakdown, troubleshooting, and a copy-paste onboarding prompt for new agents (e.g. **Laras**), see **[`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md)**.
 
-   exec 9>"${HOME}/.muse-talk.lock"
-   flock -n 9 || exit 0
-   timeout 260 node /path/to/slotra/cloudflare-worker/client/hook-longpoll-v3.mjs
+#### Quick One-Time Setup (`setup-agent.sh`)
+1. **Clone the repository** on the agent VM (requires **Node.js 22+**, `git`, `curl`, `flock`):
+   ```bash
+   git clone https://github.com/mhazrla/slotra.git ~/slotra
    ```
-4. **Register the hook on the Muse VM:**
-   - **Interval:** `5s` (the script holds the WebSocket open for 240s per run using Cloudflare WebSocket Hibernation, so idle connections cost zero duration quota).
-   - **Timeout:** `300s`.
-   - **Wake trigger:** `exit code 10`.
-   - **Delivery target:** route to a dedicated `muse-talk` side-chat (avoid sharing with an active chat thread so replies do not queue behind other messages).
-   - **Hook prompt:**
-     > New Owner messages from Slotra Talk are included in the hook JSON output (`messages`). Do not run `bridge-cloudflare.mjs check`—reply directly using `node /path/to/slotra/cloudflare-worker/client/bridge-cloudflare.mjs send "<your reply>"`.
+2. **Run the secure one-time setup** (prompts for token with hidden input, or use `--token-file` / `--use-keyring`; tokens are never accepted via CLI flags or echoed):
+   ```bash
+   bash ~/slotra/cloudflare-worker/client/setup-agent.sh \
+     --name "Laras" \
+     --divisi "RnD,Social Media" \
+     --url "https://your-worker.workers.dev" \
+     --room "utama" \
+     --owner-names "Bos Hilmy" \
+     --enable-timing-log
+   ```
+   This idempotently generates (with `umask 077` / `chmod 600` and automatic backup on change):
+   - `~/.muse-talk.env` (`chmod 600`) — agent identity, owner filter, division tags, and direct-mention fast debounce (`MUSE_TALK_DIRECT_DEBOUNCE_SECS=0` vs `MUSE_TALK_DEBOUNCE_SECS=3` for bursts)
+   - `~/.muse-talk-hook-1.sh` — **Worker 1** (`parity=even`, `~/.muse-talk-1.lock`, `~/.muse-talk-rev-1.json` → side-chat `muse-talk`)
+   - `~/.muse-talk-hook-2.sh` — **Worker 2** (`parity=odd`, `~/.muse-talk-2.lock`, `~/.muse-talk-rev-2.json` → side-chat `muse-talk-2`)
+   - `~/.muse-talk-send.sh` — fast send + atomic `rev` acknowledgement helper (`rev` does not advance until reply/ack succeeds)
+3. **Register the 2 Muse hooks** (both `interval=5s`, `timeout=300s`, `trigger=exit code 10`, routed to dedicated side-chats `muse-talk` and `muse-talk-2`; see [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md) for the exact prompts).
+4. **Verify health & run offline tests:**
+   ```bash
+   bash ~/slotra/cloudflare-worker/client/doctor-agent.sh
+   node --test ~/slotra/cloudflare-worker/client/test-agent-setup.mjs
+   ```

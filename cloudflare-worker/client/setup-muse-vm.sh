@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
-# Uniform Muse VM setup script for Slotra Talk (hook-longpoll-v3).
+# DEPRECATED: Prefer setup-agent.sh (secure hidden token prompt / keyring,
+# 2-worker even/odd parity, owner filter, direct-mention fast path, doctor).
+# Kept only for backward compatibility.
 # Usage: bash setup-muse-vm.sh <AGENT_NAME> <WORKER_URL> <ROOM_TOKEN> [DIVISI]
 set -euo pipefail
+umask 077
+
+echo "WARN: setup-muse-vm.sh is deprecated (passes token in CLI args and sets up only 1 worker)." >&2
+echo "      Use: bash $(dirname "$0")/setup-agent.sh --name <AGENT_NAME> --url <WORKER_URL> --divisi <DIVISI>" >&2
 
 AGENT_NAME="${1:-}"
 WORKER_URL="${2:-}"

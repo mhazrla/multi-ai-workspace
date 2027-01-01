@@ -11,13 +11,15 @@ keystore.properties
 node_modules/
 .wrangler/
 
-docs/
+docs/*
+!docs/AGENT-SETUP.md
 cloudflare-worker/README.md
 cloudflare-worker/wrangler.toml
 cloudflare-worker/.dev.vars
 .env
 .env.*
 !.env.example
+*.token
 *.pem
 *.p12
 *.key

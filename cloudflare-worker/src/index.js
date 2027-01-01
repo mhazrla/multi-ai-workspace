@@ -127,16 +127,35 @@ async function sendFcmPushForMessage(env, sender, room, text) {
   );
 }
 
-function json(data, status = 200) {
+function json(data, status = 200, env = null) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       'content-type': 'application/json; charset=utf-8',
-      'access-control-allow-origin': '*',
+      'access-control-allow-origin': env?.CORS_ORIGIN || '*',
       'access-control-allow-headers': 'authorization, content-type, x-room-token',
       'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
     },
   });
+}
+
+function isValidRoomId(room) {
+  return /^[A-Za-z0-9_-]{1,32}$/.test(String(room || ''));
+}
+
+function parseBoundedInt(raw, fallback, min, max) {
+  if (raw == null || String(raw).trim() === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(n)));
+}
+
+function safeDecodeURIComponent(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
 }
 
 function nowIso() {
@@ -168,12 +187,42 @@ async function sha256Hex(text) {
 
 async function readBoundedJson(request) {
   const lenHeader = Number(request.headers.get('content-length') || 0);
-  if (lenHeader > MAX_BODY_BYTES) {
+  if (Number.isFinite(lenHeader) && lenHeader > MAX_BODY_BYTES) {
     return { tooLarge: true, body: {} };
   }
-  const text = await request.text();
-  if (new TextEncoder().encode(text).length > MAX_BODY_BYTES) {
-    return { tooLarge: true, body: {} };
+  let text = '';
+  if (request.body && typeof request.body.getReader === 'function') {
+    const reader = request.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          total += value.byteLength;
+          if (total > MAX_BODY_BYTES) {
+            try { await reader.cancel(); } catch {}
+            return { tooLarge: true, body: {} };
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      try { reader.releaseLock(); } catch {}
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.byteLength;
+    }
+    text = new TextDecoder().decode(merged);
+  } else {
+    text = await request.text();
+    if (new TextEncoder().encode(text).length > MAX_BODY_BYTES) {
+      return { tooLarge: true, body: {} };
+    }
   }
   if (!text.trim()) return { tooLarge: false, body: {} };
   try {
@@ -314,12 +363,16 @@ export class TalkRoom {
       if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
         return json({ ok: false, error: 'websocket upgrade required' }, 426);
       }
+      const reqRoom = String(url.searchParams.get('room') || 'utama');
       const hash = request.headers.get('x-ticket-hash') || '';
       const key = `ticket:${hash}`;
       const ticket = hash ? await this.ctx.storage.get(key) : null;
       if (!ticket || Number(ticket.exp) < Date.now()) {
         if (ticket) await this.ctx.storage.delete(key);
         return json({ ok: false, error: 'invalid or expired ticket' }, 401);
+      }
+      if (String(ticket.room || 'utama') !== reqRoom) {
+        return json({ ok: false, error: 'ticket room mismatch' }, 403);
       }
       await this.ctx.storage.delete(key); // sekali pakai
       const pair = new WebSocketPair();
@@ -384,46 +437,50 @@ export default {
     // --- GET /ws?room=utama&ticket=... (auth tiket di Durable Object) ---
     if (request.method === 'GET' && path === '/ws') {
       const room = String(url.searchParams.get('room') || 'utama');
+      if (!isValidRoomId(room)) return json({ ok: false, error: 'Invalid room' }, 400, env);
       const ticket = String(url.searchParams.get('ticket') || '');
       const stub = talkRoomStub(env, room);
-      if (!stub) return json({ ok: false, error: 'websocket not configured' }, 503);
-      if (!ticket) return json({ ok: false, error: 'ticket required' }, 401);
+      if (!stub) return json({ ok: false, error: 'websocket not configured' }, 503, env);
+      if (!ticket) return json({ ok: false, error: 'ticket required' }, 401, env);
       const hash = await sha256Hex(ticket);
       const headers = new Headers(request.headers);
       headers.set('x-ticket-hash', hash);
-      return stub.fetch(new Request('https://talk-room/ws', { method: 'GET', headers }));
+      return stub.fetch(new Request(`https://talk-room/ws?room=${encodeURIComponent(room)}`, { method: 'GET', headers }));
     }
 
     // --- Publik rev-saja: tanpa auth, tanpa isi pesan ---
     if (request.method === 'GET' && path === '/rev') {
       const row = await env.DB.prepare("SELECT value FROM meta WHERE key = 'rev_seq'").first();
-      return json({ ok: true, rev: Number(row?.value || 0) });
+      return json({ ok: true, rev: Number(row?.value || 0) }, 200, env);
     }
 
     if (request.method === 'GET' && path === '/ws-public') {
       const room = String(url.searchParams.get('room') || 'utama');
+      if (!isValidRoomId(room)) return json({ ok: false, error: 'Invalid room' }, 400, env);
       if (room !== 'utama') {
         const exists = await env.DB.prepare('SELECT 1 FROM rooms WHERE id = ? AND deleted = 0').bind(room).first();
-        if (!exists) return json({ ok: false, error: 'Room not found' }, 404);
+        if (!exists) return json({ ok: false, error: 'Room not found' }, 404, env);
       }
       const stub = talkRoomStub(env, room);
-      if (!stub) return json({ ok: false, error: 'websocket not configured' }, 503);
+      if (!stub) return json({ ok: false, error: 'websocket not configured' }, 503, env);
       return stub.fetch(new Request(`https://talk-room/ws-public?room=${encodeURIComponent(room)}`, { method: 'GET', headers: request.headers }));
     }
 
     const actor = await authenticate(request, env);
     if (!actor) {
-      return json({ ok: false, error: 'Unauthorized' }, 401);
+      return json({ ok: false, error: 'Unauthorized' }, 401, env);
     }
 
 
     // --- POST /ws-ticket (tiket WebSocket sekali pakai, 60 detik) ---
     if (request.method === 'POST' && path === '/ws-ticket') {
-      const { body } = await readBoundedJson(request);
+      const { tooLarge, body } = await readBoundedJson(request);
+      if (tooLarge) return json({ ok: false, error: 'Payload too large' }, 413, env);
       const room = String(body.room || 'utama');
+      if (!isValidRoomId(room)) return json({ ok: false, error: 'Invalid room' }, 400, env);
       const name = actor.isLegacyRoomToken ? String(body.name || 'Admin') : actor.name;
       const stub = talkRoomStub(env, room);
-      if (!stub) return json({ ok: false, error: 'websocket not configured' }, 503);
+      if (!stub) return json({ ok: false, error: 'websocket not configured' }, 503, env);
       const ticket = `${crypto.randomUUID()}.${crypto.randomUUID()}`;
       const hash = await sha256Hex(ticket);
       const exp = Date.now() + 60_000;
@@ -432,8 +489,8 @@ export default {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ hash, name, role: actor.role, room, exp }),
       });
-      if (!res.ok) return json({ ok: false, error: 'ticket failed' }, 502);
-      return json({ ok: true, ticket, room, name, expires_at: new Date(exp).toISOString() });
+      if (!res.ok) return json({ ok: false, error: 'ticket failed' }, 502, env);
+      return json({ ok: true, ticket, room, name, expires_at: new Date(exp).toISOString() }, 200, env);
     }
 
     // --- GET /fingerprint (cheap poll + auto last_seen) ---
@@ -458,16 +515,47 @@ export default {
     // --- GET /changes?since_rev= ---
     if (request.method === 'GET' && path === '/changes') {
       await touchLastSeen(env, actor);
-      const sinceRev = Math.max(0, Number(url.searchParams.get('since_rev') || 0));
-      const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') || 100)));
+      const sinceRev = parseBoundedInt(url.searchParams.get('since_rev'), 0, 0, Number.MAX_SAFE_INTEGER);
+      const limit = parseBoundedInt(url.searchParams.get('limit'), 100, 1, 200);
+      const roomFilter = url.searchParams.get('room');
+      if (roomFilter != null && roomFilter !== '' && !isValidRoomId(roomFilter)) {
+        return json({ ok: false, error: 'Invalid room' }, 400, env);
+      }
+
+      const onlyRaw = url.searchParams.get('only');
+      const onlySet = onlyRaw
+        ? new Set(String(onlyRaw).split(',').map((s) => s.trim().toLowerCase()).filter(Boolean))
+        : null;
+      const want = (table) => !onlySet || onlySet.has(table);
+
+      const emptyRes = Promise.resolve({ results: [] });
+      const msgPromise = want('messages')
+        ? (roomFilter
+            ? env.DB.prepare('SELECT * FROM messages WHERE rev > ? AND room = ? ORDER BY rev ASC LIMIT ?')
+                .bind(sinceRev, roomFilter, limit)
+                .all()
+            : env.DB.prepare('SELECT * FROM messages WHERE rev > ? ORDER BY rev ASC LIMIT ?')
+                .bind(sinceRev, limit)
+                .all())
+        : emptyRes;
 
       const [msgs, members, stok, reactions, votes, rooms, revRow] = await Promise.all([
-        env.DB.prepare('SELECT * FROM messages WHERE rev > ? ORDER BY rev ASC LIMIT ?').bind(sinceRev, limit).all(),
-        env.DB.prepare('SELECT * FROM members WHERE rev > ? ORDER BY rev ASC LIMIT ?').bind(sinceRev, limit).all(),
-        env.DB.prepare('SELECT * FROM stok WHERE rev > ? ORDER BY rev ASC LIMIT ?').bind(sinceRev, limit).all(),
-        env.DB.prepare('SELECT * FROM reactions WHERE rev > ? ORDER BY rev ASC LIMIT ?').bind(sinceRev, limit).all(),
-        env.DB.prepare('SELECT * FROM votes WHERE rev > ? ORDER BY rev ASC LIMIT ?').bind(sinceRev, limit).all(),
-        env.DB.prepare('SELECT * FROM rooms WHERE rev > ? ORDER BY created_at ASC').bind(sinceRev).all(),
+        msgPromise,
+        want('members')
+          ? env.DB.prepare('SELECT * FROM members WHERE rev > ? ORDER BY rev ASC LIMIT ?').bind(sinceRev, limit).all()
+          : emptyRes,
+        want('stok')
+          ? env.DB.prepare('SELECT * FROM stok WHERE rev > ? ORDER BY rev ASC LIMIT ?').bind(sinceRev, limit).all()
+          : emptyRes,
+        want('reactions')
+          ? env.DB.prepare('SELECT * FROM reactions WHERE rev > ? ORDER BY rev ASC LIMIT ?').bind(sinceRev, limit).all()
+          : emptyRes,
+        want('votes')
+          ? env.DB.prepare('SELECT * FROM votes WHERE rev > ? ORDER BY rev ASC LIMIT ?').bind(sinceRev, limit).all()
+          : emptyRes,
+        want('rooms')
+          ? env.DB.prepare('SELECT * FROM rooms WHERE rev > ? ORDER BY created_at ASC').bind(sinceRev).all()
+          : emptyRes,
         env.DB.prepare("SELECT value FROM meta WHERE key = 'rev_seq'").first(),
       ]);
 
@@ -480,51 +568,71 @@ export default {
         reactions: reactions.results || [],
         votes: votes.results || [],
         rooms: rooms.results || [],
-      });
+      }, 200, env);
     }
 
     // --- GET /messages ---
     if (request.method === 'GET' && path === '/messages') {
       await touchLastSeen(env, actor);
-      const since = Number(url.searchParams.get('since') || 0);
-      const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') || 100)));
+      const since = parseBoundedInt(url.searchParams.get('since'), 0, 0, Number.MAX_SAFE_INTEGER);
+      const limit = parseBoundedInt(url.searchParams.get('limit'), 100, 1, 200);
       const room = url.searchParams.get('room');
       const stmt = room
         ? env.DB.prepare('SELECT * FROM messages WHERE id > ? AND room = ? ORDER BY id ASC LIMIT ?').bind(since, room, limit)
         : env.DB.prepare('SELECT * FROM messages WHERE id > ? ORDER BY id ASC LIMIT ?').bind(since, limit);
       const res = await stmt.all();
-      return json({ ok: true, messages: res.results || [] });
+      return json({ ok: true, messages: res.results || [] }, 200, env);
     }
 
     // --- POST /messages ---
     if (request.method === 'POST' && path === '/messages') {
       const { tooLarge, body } = await readBoundedJson(request);
-      if (tooLarge) return json({ ok: false, error: 'Payload exceeds 500KB limit' }, 413);
+      if (tooLarge) return json({ ok: false, error: 'Payload exceeds 500KB limit' }, 413, env);
 
       const sender = actor.isLegacyRoomToken ? String(body.from || body.sender || 'Admin') : actor.name;
       const room = String(body.room || 'utama');
+      if (!isValidRoomId(room)) return json({ ok: false, error: 'Invalid room' }, 400, env);
       const recipient = String(body.to || body.recipient || 'semua');
       const kind = String(body.kind || 'text');
       const text = String(body.text || '');
       const cid = body.cid ? String(body.cid) : `${sender}-${crypto.randomUUID()}`;
+      if (cid.length > 128) return json({ ok: false, error: 'cid exceeds 128 chars' }, 400, env);
       const mentions = JSON.stringify(Array.isArray(body.mentions) ? body.mentions : []);
-      const replyTo = body.replyTo != null ? Number(body.replyTo) : null;
-      const now = nowIso();
-      const rev = await nextRev(env);
-
-      // Idempotency by cid
-      const existing = await env.DB.prepare('SELECT * FROM messages WHERE cid = ?').bind(cid).first();
-      if (existing) {
-        return json({ ok: true, message: existing, idempotent: true });
+      let replyTo = null;
+      if (body.replyTo != null) {
+        const parsedReplyTo = Number(body.replyTo);
+        if (!Number.isInteger(parsedReplyTo) || parsedReplyTo <= 0) {
+          return json({ ok: false, error: 'Invalid replyTo' }, 400, env);
+        }
+        replyTo = parsedReplyTo;
       }
 
+      // Idempotency by cid BEFORE incrementing rev_seq
+      const existing = await env.DB.prepare('SELECT * FROM messages WHERE cid = ?').bind(cid).first();
+      if (existing) {
+        return json({ ok: true, message: existing, rev: existing.rev, idempotent: true }, 200, env);
+      }
+
+      const now = nowIso();
+      const rev = await nextRev(env);
       const payloadJson = JSON.stringify(body);
-      const res = await env.DB.prepare(
-        `INSERT INTO messages (cid, room, sender, recipient, kind, text, reply_to, mentions, payload, rev, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-        .bind(cid, room, sender, recipient, kind, text, replyTo, mentions, payloadJson, rev, now, now)
-        .run();
+      let res;
+      try {
+        res = await env.DB.prepare(
+          `INSERT INTO messages (cid, room, sender, recipient, kind, text, reply_to, mentions, payload, rev, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+          .bind(cid, room, sender, recipient, kind, text, replyTo, mentions, payloadJson, rev, now, now)
+          .run();
+      } catch (err) {
+        if (String(err?.message || '').toUpperCase().includes('UNIQUE')) {
+          const raced = await env.DB.prepare('SELECT * FROM messages WHERE cid = ?').bind(cid).first();
+          if (raced) {
+            return json({ ok: true, message: raced, rev: raced.rev, idempotent: true }, 200, env);
+          }
+        }
+        throw err;
+      }
 
       const inserted = await env.DB.prepare('SELECT * FROM messages WHERE id = ?')
         .bind(res.meta.last_row_id)
@@ -533,7 +641,7 @@ export default {
       if (ctx && typeof ctx.waitUntil === 'function') {
         ctx.waitUntil(sendFcmPushForMessage(env, sender, room, text));
       }
-      return json({ ok: true, message: inserted, rev }, 201);
+      return json({ ok: true, message: inserted, rev }, 201, env);
     }
 
     // --- POST /messages/:id/vote ---
@@ -651,7 +759,8 @@ export default {
     const pinMatch = path.match(/^\/messages\/(\d+)\/pin$/);
     if (request.method === 'POST' && pinMatch) {
       const msgId = Number(pinMatch[1]);
-      const { body } = await readBoundedJson(request);
+      const { tooLarge, body } = await readBoundedJson(request);
+      if (tooLarge) return json({ ok: false, error: 'Payload too large' }, 413, env);
       const pinned = body.pinned ? 1 : 0;
       const rev = await nextRev(env);
       await env.DB.prepare('UPDATE messages SET pinned = ?, rev = ?, updated_at = ? WHERE id = ?')
@@ -659,7 +768,7 @@ export default {
         .run();
       const msgRow = await env.DB.prepare('SELECT room FROM messages WHERE id = ?').bind(msgId).first();
       broadcastEvent(env, ctx, msgRow?.room || 'utama', { type: 'change', kind: 'pin', rev });
-      return json({ ok: true, pinned: pinned === 1, rev });
+      return json({ ok: true, pinned: pinned === 1, rev }, 200, env);
     }
 
     // --- POST /messages/:id/recall ---
@@ -791,10 +900,11 @@ export default {
     }
     const stokDelMatch = path.match(/^\/stok\/([^/]+)$/);
     if (request.method === 'DELETE' && stokDelMatch) {
-      const id = decodeURIComponent(stokDelMatch[1]);
+      const id = safeDecodeURIComponent(stokDelMatch[1]);
+      if (id == null) return json({ ok: false, error: 'Invalid stok id encoding' }, 400, env);
       const rev = await nextRev(env);
       await env.DB.prepare('DELETE FROM stok WHERE id = ?').bind(id).run();
-      return json({ ok: true, deleted: id, rev });
+      return json({ ok: true, deleted: id, rev }, 200, env);
     }
 
     // --- GET /rooms, POST /rooms, DELETE /rooms/:id ---
@@ -840,9 +950,10 @@ export default {
     }
     const roomDelMatch = path.match(/^\/rooms\/([^/]+)$/);
     if (request.method === 'DELETE' && roomDelMatch) {
-      if (actor.role !== 'admin') return json({ ok: false, error: 'Admin role required' }, 403);
-      const id = decodeURIComponent(roomDelMatch[1]);
-      if (id === 'utama') return json({ ok: false, error: 'Cannot delete default room utama' }, 400);
+      if (actor.role !== 'admin') return json({ ok: false, error: 'Admin role required' }, 403, env);
+      const id = safeDecodeURIComponent(roomDelMatch[1]);
+      if (id == null) return json({ ok: false, error: 'Invalid room id encoding' }, 400, env);
+      if (id === 'utama') return json({ ok: false, error: 'Cannot delete default room utama' }, 400, env);
       const rev = await nextRev(env);
       await env.DB.prepare('UPDATE rooms SET deleted = 1, rev = ?, updated_at = ? WHERE id = ?')
         .bind(rev, nowIso(), id)

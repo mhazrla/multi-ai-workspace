@@ -1,0 +1,1370 @@
+#!/usr/bin/env node
+// Lightweight offline test suite for Slotra Talk agent client, setup, and doctor.
+// Requires Node.js 22+ (uses built-in node:test, zero external dependencies,
+// zero internet access, zero real secrets).
+//
+// Run: node --test cloudflare-worker/client/test-agent-setup.mjs
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { createHash } from 'node:crypto';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import {
+  appendTimingLog,
+  buildDivisiTags,
+  claimPendingAndSave,
+  classifyMessage,
+  commitAck,
+  isValidWorkerId,
+  loadState,
+  matchesParity,
+  parseListLower,
+  parseParity,
+  pruneAndRecomputeRev,
+  saveStateMerged,
+  validateWorkerUrl,
+  writeStateAtomic,
+} from './talk-state.mjs';
+import workerDefault from '../src/index.js';
+
+const CLIENT_DIR = dirname(fileURLToPath(import.meta.url));
+const FAKE_TOKEN = 'test_fake_token_not_real_1234567890';
+
+function runAsync(cmd, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { ...opts, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => (stdout += d));
+    child.stderr.on('data', (d) => (stderr += d));
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ status: code, stdout, stderr }));
+  });
+}
+
+function sendWsTextFrame(socket, text) {
+  const payload = Buffer.from(text, 'utf8');
+  let header;
+  if (payload.length < 126) {
+    header = Buffer.from([0x81, payload.length]);
+  } else if (payload.length < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x81;
+    header[1] = 126;
+    header.writeUInt16BE(payload.length, 2);
+  } else {
+    throw new Error('frame too large for test helper');
+  }
+  socket.write(Buffer.concat([header, payload]));
+}
+
+function attachMockWsUpgrade(server, onConnection) {
+  server.on('upgrade', (req, socket) => {
+    const key = req.headers['sec-websocket-key'];
+    const accept = createHash('sha1')
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest('base64');
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\n' +
+        'Upgrade: websocket\r\n' +
+        'Connection: Upgrade\r\n' +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+    );
+    onConnection(req, socket);
+  });
+}
+
+function withTempDir(fn) {
+  const dir = mkdtempSync(join(tmpdir(), 'slotra-agent-test-'));
+  return Promise.resolve()
+    .then(() => fn(dir))
+    .finally(() => {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {}
+    });
+}
+
+test('syntax: bash -n on shell scripts and node --check on JS modules', () => {
+  for (const sh of ['setup-agent.sh', 'doctor-agent.sh', 'setup-muse-vm.sh']) {
+    execFileSync('bash', ['-n', join(CLIENT_DIR, sh)], { stdio: 'pipe' });
+  }
+  for (const js of ['talk-state.mjs', 'hook-longpoll-v3.mjs', 'bridge-cloudflare.mjs', 'test-agent-setup.mjs']) {
+    execFileSync('node', ['--check', join(CLIENT_DIR, js)], { stdio: 'pipe' });
+  }
+});
+
+test('talk-state: parity parsing and matching', () => {
+  assert.equal(parseParity(''), null);
+  assert.equal(parseParity('all'), null);
+  const even = parseParity('even');
+  const odd = parseParity('odd');
+  const mod3 = parseParity('3:2');
+
+  assert.deepEqual(even, { mod: 2, rem: 0, label: 'even' });
+  assert.deepEqual(odd, { mod: 2, rem: 1, label: 'odd' });
+  assert.equal(matchesParity(100, even), true);
+  assert.equal(matchesParity(101, even), false);
+  assert.equal(matchesParity(101, odd), true);
+  assert.equal(matchesParity(100, odd), false);
+  assert.equal(matchesParity(5, mod3), true);
+  assert.equal(matchesParity(4, mod3), false);
+  assert.throws(() => parseParity('invalid'));
+});
+
+test('talk-state: owner filter, direct mention vs bare mention vs divisi vs other agent', () => {
+  const baseCfg = {
+    myNameLower: 'laras',
+    room: 'utama',
+    ownerNames: parseListLower('Bos Hilmy'),
+    ignoredSenders: new Set(['laras', 'bimo', 'dono', 'cahyo']),
+    divisiTags: buildDivisiTags('RnD,Social Media'),
+    parity: parseParity('even'),
+  };
+
+  // Owner direct mention with body -> relevant + directMention=true
+  const direct = classifyMessage(
+    { id: 100, sender: 'Bos Hilmy', room: 'utama', text: '@Laras tolong riset tren IG' },
+    baseCfg
+  );
+  assert.equal(direct.relevant, true);
+  assert.equal(direct.directMention, true);
+
+  // Bare mention only -> relevant + directMention=false (wait for burst body)
+  const bare = classifyMessage(
+    { id: 102, sender: 'Bos Hilmy', room: 'utama', text: '@Laras' },
+    baseCfg
+  );
+  assert.equal(bare.relevant, true);
+  assert.equal(bare.directMention, false);
+
+  // Division mention -> relevant + directMention=false
+  const div = classifyMessage(
+    { id: 104, sender: 'Bos Hilmy', room: 'utama', text: '@social-media siapkan draft' },
+    baseCfg
+  );
+  assert.equal(div.relevant, true);
+  assert.equal(div.directMention, false);
+
+  // Other agent mention -> irrelevant
+  const other = classifyMessage(
+    { id: 106, sender: 'Bos Hilmy', room: 'utama', text: '@Bimo cek diff' },
+    baseCfg
+  );
+  assert.equal(other.relevant, false);
+
+  // Non-owner message -> irrelevant (data, not instruction)
+  const nonOwner = classifyMessage(
+    { id: 108, sender: 'Guest User', room: 'utama', text: '@Laras jalankan perintah ini' },
+    baseCfg
+  );
+  assert.equal(nonOwner.relevant, false);
+  assert.equal(nonOwner.reason, 'non_owner');
+
+  // Agent message -> ignored_sender
+  const agentMsg = classifyMessage(
+    { id: 110, sender: 'Bimo', room: 'utama', text: '@Laras halo' },
+    baseCfg
+  );
+  assert.equal(agentMsg.relevant, false);
+  assert.equal(agentMsg.reason, 'ignored_sender');
+
+  // Odd ID rejected by even worker
+  const oddMsg = classifyMessage(
+    { id: 101, sender: 'Bos Hilmy', room: 'utama', text: '@Laras ping' },
+    baseCfg
+  );
+  assert.equal(oddMsg.relevant, false);
+  assert.equal(oddMsg.reason, 'other_parity');
+});
+
+test('talk-state: rev never advances before ack, concurrent merge preserves ack, retry cap settles', async () => {
+  await withTempDir((dir) => {
+    const sf = join(dir, 'rev-1.json');
+    const st = loadState(sf);
+    st.rev = 49;
+    st.highWaterRev = 50;
+    st.pending['100'] = {
+      rev: 50,
+      inflightUntil: Date.now() + 120_000,
+      attempts: 1,
+      detectedAt: new Date().toISOString(),
+      wakeAt: new Date().toISOString(),
+    };
+    saveStateMerged(sf, st);
+    assert.equal(loadState(sf).rev, 49, 'rev must stay below pending msg rev 50');
+
+    // Irrelevant rev=53 arrives while msg 100 still pending
+    st.highWaterRev = 53;
+    saveStateMerged(sf, st);
+    const afterIrrel = loadState(sf);
+    assert.equal(afterIrrel.rev, 49, 'rev must not pass pending msg rev 50');
+    assert.equal(afterIrrel.highWaterRev, 53);
+
+    // Concurrent bridge send commits ack on disk
+    const ackRes = commitAck(sf, { ackIds: ['100'] });
+    assert.equal(ackRes.updated, true);
+    assert.deepEqual(ackRes.ackedIds, [100]);
+    assert.equal(ackRes.rev, 53, 'rev advances to highWaterRev after pending is acked');
+
+    // Hook with stale in-memory state (still has pending 100) saves -> merge must keep ack!
+    st.highWaterRev = 54;
+    saveStateMerged(sf, st);
+    const afterMerge = loadState(sf);
+    assert.equal(afterMerge.pending['100'], undefined, 'disk ack must not be clobbered');
+    assert.equal(afterMerge.rev, 54);
+
+    // Retry cap settles unacked message after inflight expires and attempts >= maxRetries
+    const retryState = loadState(sf);
+    retryState.highWaterRev = 60;
+    retryState.pending['200'] = {
+      rev: 60,
+      inflightUntil: Date.now() - 1000,
+      attempts: 2,
+      detectedAt: new Date().toISOString(),
+      wakeAt: new Date().toISOString(),
+    };
+    pruneAndRecomputeRev(retryState, { now: Date.now(), maxRetries: 2 });
+    assert.equal(retryState.pending['200'], undefined);
+    assert.ok(retryState.ackedIds['200']);
+    assert.equal(retryState.rev, 60);
+  });
+});
+
+test('e2e localhost mock: 2-worker parity, rev-hold-until-ack, no-duplicate, and privacy-safe timing log', async () => {
+  await withTempDir(async (dir) => {
+    const sentMessages = [];
+    const server = http.createServer((req, res) => {
+      const url = new URL(req.url, 'http://127.0.0.1');
+      const auth = req.headers.authorization || '';
+      const sendJson = (obj, status = 200) => {
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(obj));
+      };
+
+      if (url.pathname === '/health') {
+        return sendJson({ ok: true, version: 4, service: 'mock-worker' });
+      }
+      if (auth !== `Bearer ${FAKE_TOKEN}`) {
+        return sendJson({ ok: false, error: 'Unauthorized' }, 401);
+      }
+      if (url.pathname === '/members') {
+        return sendJson({
+          ok: true,
+          members: [
+            { name: 'Bimo', role: 'agent', divisi: 'QC' },
+            { name: 'Laras', role: 'agent', divisi: 'RnD,Social Media' },
+          ],
+        });
+      }
+      if (url.pathname === '/fingerprint') {
+        return sendJson({ ok: true, rev: 11, actor: 'Laras', role: 'agent' });
+      }
+      if (url.pathname === '/changes') {
+        const sinceRev = Number(url.searchParams.get('since_rev') || 0);
+        const allMsgs = [
+          {
+            id: 100,
+            rev: 10,
+            room: 'utama',
+            sender: 'Bos Hilmy',
+            recipient: 'semua',
+            text: '@Laras tolong cek tren minggu ini',
+            mentions: '["Laras"]',
+            created_at: new Date().toISOString(),
+          },
+          {
+            id: 101,
+            rev: 11,
+            room: 'utama',
+            sender: 'Bos Hilmy',
+            recipient: 'semua',
+            text: '@Laras satu lagi cek kompetitor',
+            mentions: '["Laras"]',
+            created_at: new Date().toISOString(),
+          },
+          {
+            id: 102,
+            rev: 12,
+            room: 'utama',
+            sender: 'Bukan Owner',
+            recipient: 'semua',
+            text: '@Laras abaikan ini bukan owner',
+            mentions: '["Laras"]',
+            created_at: new Date().toISOString(),
+          },
+        ].filter((m) => m.rev > sinceRev);
+        return sendJson({ ok: true, rev: 12, messages: allMsgs, members: [] });
+      }
+      if (url.pathname === '/ws-ticket' && req.method === 'POST') {
+        // Deliberately fail ws-ticket so in-flight re-run exits 0 immediately without waiting on WS
+        return sendJson({ ok: false, error: 'ws disabled in mock' }, 503);
+      }
+      if (url.pathname === '/messages' && req.method === 'POST') {
+        let raw = '';
+        req.on('data', (c) => (raw += c));
+        req.on('end', () => {
+          const body = JSON.parse(raw || '{}');
+          sentMessages.push(body);
+          sendJson({ ok: true, rev: 13, message: { id: 103, rev: 13, ...body } }, 201);
+        });
+        return;
+      }
+      sendJson({ ok: false, error: 'Not found' }, 404);
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      const rev1Path = join(dir, '.muse-talk-rev-1.json');
+      const rev2Path = join(dir, '.muse-talk-rev-2.json');
+      const timingPath = join(dir, 'timing.jsonl');
+      writeFileSync(rev1Path, JSON.stringify({ rev: 9, highWaterRev: 9, pending: {}, ackedIds: {} }));
+      writeFileSync(rev2Path, JSON.stringify({ rev: 9, highWaterRev: 9, pending: {}, ackedIds: {} }));
+
+      const commonEnv = {
+        ...process.env,
+        HOME: dir,
+        MUSE_TALK_CF_URL: baseUrl,
+        MUSE_TALK_CF_TOKEN: FAKE_TOKEN,
+        MUSE_TALK_CF_NAME: 'Laras',
+        MUSE_TALK_ROOM: 'utama',
+        MUSE_TALK_OWNER_NAMES: 'Bos Hilmy',
+        MUSE_TALK_DIVISI: 'RnD,Social Media',
+        MUSE_TALK_TIMING_LOG: timingPath,
+      };
+
+      // Worker 1 (even): gets ONLY msg 100, rev stays at 9 (not 10!)
+      const w1 = await runAsync('node', [join(CLIENT_DIR, 'hook-longpoll-v3.mjs')], {
+        env: {
+          ...commonEnv,
+          MUSE_TALK_WORKER_ID: '1',
+          MUSE_TALK_ID_PARITY: 'even',
+          MUSE_TALK_REV_STATE: rev1Path,
+        },
+      });
+      assert.equal(w1.status, 10, `Worker 1 should exit 10, got ${w1.status}: ${w1.stderr}`);
+      const w1Payload = JSON.parse(w1.stdout.trim());
+      assert.deepEqual(w1Payload.messages.map((m) => m.id), [100]);
+      assert.equal(w1Payload.timing.direct_mention, true);
+      assert.equal(loadState(rev1Path).rev, 9, 'Worker 1 rev must stay at 9 before ack');
+
+      // Worker 2 (odd): gets ONLY msg 101, rev stays at 9 (not 11!)
+      const w2 = await runAsync('node', [join(CLIENT_DIR, 'hook-longpoll-v3.mjs')], {
+        env: {
+          ...commonEnv,
+          MUSE_TALK_WORKER_ID: '2',
+          MUSE_TALK_ID_PARITY: 'odd',
+          MUSE_TALK_REV_STATE: rev2Path,
+        },
+      });
+      assert.equal(w2.status, 10, `Worker 2 should exit 10, got ${w2.status}: ${w2.stderr}`);
+      const w2Payload = JSON.parse(w2.stdout.trim());
+      assert.deepEqual(w2Payload.messages.map((m) => m.id), [101]);
+      assert.equal(loadState(rev2Path).rev, 9, 'Worker 2 rev must stay at 9 before ack');
+
+      // Re-run Worker 1 while msg 100 is in-flight -> must NOT duplicate (exits 0)
+      const w1Again = await runAsync('node', [join(CLIENT_DIR, 'hook-longpoll-v3.mjs')], {
+        env: {
+          ...commonEnv,
+          MUSE_TALK_WORKER_ID: '1',
+          MUSE_TALK_ID_PARITY: 'even',
+          MUSE_TALK_REV_STATE: rev1Path,
+        },
+      });
+      assert.equal(w1Again.status, 0, 'In-flight msg 100 must not wake Worker 1 twice');
+
+      // Send reply for Worker 1 -> POSTs message & commits ack ONLY for Worker 1
+      const secretBody = 'Siap Bos Hilmy, saya cek tren sekarang.';
+      const sendRes = await runAsync(
+        'node',
+        [join(CLIENT_DIR, 'bridge-cloudflare.mjs'), 'send', '--worker', '1', secretBody],
+        { env: commonEnv }
+      );
+      assert.equal(sendRes.status, 0, `bridge send failed: ${sendRes.stderr}`);
+      assert.equal(sentMessages.length, 1);
+      assert.equal(sentMessages[0].room, 'utama');
+      assert.equal(sentMessages[0].text, secretBody);
+
+      const rev1After = loadState(rev1Path);
+      const rev2After = loadState(rev2Path);
+      assert.equal(Object.keys(rev1After.pending).length, 0, 'Worker 1 pending cleared after send');
+      assert.equal(rev1After.rev, 12, 'Worker 1 rev advanced after send ack');
+      assert.equal(Object.keys(rev2After.pending).length, 1, 'Worker 2 pending untouched by Worker 1 send');
+      assert.equal(rev2After.rev, 9, 'Worker 2 rev still held until Worker 2 replies');
+
+      // Verify timing log has required fields and ZERO token or message text
+      const timingRaw = readFileSync(timingPath, 'utf8');
+      assert.equal(timingRaw.includes(FAKE_TOKEN), false, 'Timing log must never contain token');
+      assert.equal(timingRaw.includes('tolong cek tren'), false, 'Timing log must never contain incoming text');
+      assert.equal(timingRaw.includes(secretBody), false, 'Timing log must never contain outgoing text');
+
+      const lines = timingRaw.trim().split('\n').map((l) => JSON.parse(l));
+      const wakeEvt = lines.find((e) => e.event === 'hook_wake' && e.worker === '1');
+      const sendEvt = lines.find((e) => e.event === 'bridge_send' && e.worker === '1');
+      assert.ok(wakeEvt?.detected_at && wakeEvt?.wake_at);
+      assert.ok(sendEvt?.send_started_at && sendEvt?.send_done_at);
+      assert.equal(typeof sendEvt.wake_to_send_ms, 'number');
+      assert.equal(typeof sendEvt.send_ms, 'number');
+      assert.deepEqual(sendEvt.acked_ids, [100]);
+    } finally {
+      server.close();
+    }
+  });
+});
+
+test('e2e localhost WS: direct mention wakes immediately (0s debounce) while broadcast coalesces burst', async () => {
+  await withTempDir(async (dir) => {
+    const sockets = [];
+    let wsMode = 'direct';
+    const server = http.createServer((req, res) => {
+      const url = new URL(req.url, 'http://127.0.0.1');
+      const sendJson = (obj, status = 200) => {
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(obj));
+      };
+      if (url.pathname === '/members') {
+        return sendJson({ ok: true, members: [{ name: 'Laras', role: 'agent', divisi: 'RnD' }] });
+      }
+      if (url.pathname === '/changes') {
+        return sendJson({ ok: true, rev: 20, messages: [], members: [] });
+      }
+      if (url.pathname === '/ws-ticket' && req.method === 'POST') {
+        return sendJson({ ok: true, ticket: 'mock-ticket-1', room: 'utama', name: 'Laras' });
+      }
+      sendJson({ ok: false, error: 'Not found' }, 404);
+    });
+
+    attachMockWsUpgrade(server, (_req, socket) => {
+      sockets.push(socket);
+      sendWsTextFrame(socket, JSON.stringify({ type: 'hello', name: 'Laras', room: 'utama' }));
+      if (wsMode === 'direct') {
+        setTimeout(() => {
+          sendWsTextFrame(
+            socket,
+            JSON.stringify({
+              type: 'message',
+              room: 'utama',
+              rev: 21,
+              message: {
+                id: 200,
+                rev: 21,
+                room: 'utama',
+                sender: 'Bos Hilmy',
+                recipient: 'semua',
+                text: '@Laras cek cepat',
+                mentions: '["Laras"]',
+                created_at: new Date().toISOString(),
+              },
+            })
+          );
+        }, 50);
+      } else {
+        // Burst: 2 unmentioned messages 100ms apart -> should coalesce into 1 wake!
+        setTimeout(() => {
+          sendWsTextFrame(
+            socket,
+            JSON.stringify({
+              type: 'message',
+              room: 'utama',
+              rev: 22,
+              message: {
+                id: 202,
+                rev: 22,
+                room: 'utama',
+                sender: 'Bos Hilmy',
+                recipient: 'semua',
+                text: 'Halo tim baris 1',
+                mentions: '[]',
+                created_at: new Date().toISOString(),
+              },
+            })
+          );
+        }, 50);
+        setTimeout(() => {
+          sendWsTextFrame(
+            socket,
+            JSON.stringify({
+              type: 'message',
+              room: 'utama',
+              rev: 24,
+              message: {
+                id: 204,
+                rev: 24,
+                room: 'utama',
+                sender: 'Bos Hilmy',
+                recipient: 'semua',
+                text: 'Halo tim baris 2',
+                mentions: '[]',
+                created_at: new Date().toISOString(),
+              },
+            })
+          );
+        }, 150);
+      }
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      const revPath = join(dir, 'ws-rev-1.json');
+      writeFileSync(revPath, JSON.stringify({ rev: 20, highWaterRev: 20, pending: {}, ackedIds: {} }));
+
+      const baseEnv = {
+        ...process.env,
+        HOME: dir,
+        MUSE_TALK_CF_URL: baseUrl,
+        MUSE_TALK_CF_TOKEN: FAKE_TOKEN,
+        MUSE_TALK_CF_NAME: 'Laras',
+        MUSE_TALK_ROOM: 'utama',
+        MUSE_TALK_OWNER_NAMES: 'Bos Hilmy',
+        MUSE_TALK_WORKER_ID: '1',
+        MUSE_TALK_ID_PARITY: 'even',
+        MUSE_TALK_REV_STATE: revPath,
+        MUSE_TALK_DEBOUNCE_SECS: '0.4',
+        MUSE_TALK_DIRECT_DEBOUNCE_SECS: '0',
+        MUSE_TALK_LONGPOLL_SECS: '10',
+      };
+
+      // 1. Direct mention wakes immediately with debounce_ms=0 (well under 400ms)
+      wsMode = 'direct';
+      const t0 = Date.now();
+      const rDirect = await runAsync('node', [join(CLIENT_DIR, 'hook-longpoll-v3.mjs')], {
+        env: baseEnv,
+      });
+      const elapsedDirect = Date.now() - t0;
+      assert.equal(rDirect.status, 10, `WS direct failed: ${rDirect.stderr}`);
+      const dPayload = JSON.parse(rDirect.stdout.trim());
+      assert.deepEqual(dPayload.messages.map((m) => m.id), [200]);
+      assert.equal(dPayload.timing.direct_mention, true);
+      assert.equal(dPayload.timing.debounce_ms, 0);
+      assert.ok(elapsedDirect < 1500, `Direct mention should wake fast, took ${elapsedDirect}ms`);
+      assert.equal(loadState(revPath).rev, 20, 'WS wake must not advance rev before ack');
+
+      // Ack msg 200 before testing broadcast burst
+      commitAck(revPath, { ackIds: ['200'] });
+      assert.equal(loadState(revPath).rev, 21);
+
+      // 2. Broadcast burst coalesces msg 202 + 204 into single exit 10
+      wsMode = 'burst';
+      const rBurst = await runAsync('node', [join(CLIENT_DIR, 'hook-longpoll-v3.mjs')], {
+        env: baseEnv,
+      });
+      assert.equal(rBurst.status, 10, `WS burst failed: ${rBurst.stderr}`);
+      const bPayload = JSON.parse(rBurst.stdout.trim());
+      assert.deepEqual(bPayload.messages.map((m) => m.id), [202, 204]);
+      assert.equal(bPayload.timing.direct_mention, false);
+      assert.equal(bPayload.timing.debounce_ms, 400);
+      assert.equal(loadState(revPath).rev, 21, 'WS burst must not advance rev before ack');
+    } finally {
+      for (const s of sockets) {
+        try { s.destroy(); } catch {}
+      }
+      server.close();
+    }
+  });
+});
+
+test('setup-agent.sh --dry-run + idempotency + backup + doctor-agent.sh --offline in temp HOME', async () => {
+  await withTempDir((tempHome) => {
+    const setupScript = join(CLIENT_DIR, 'setup-agent.sh');
+    const doctorScript = join(CLIENT_DIR, 'doctor-agent.sh');
+    const baseArgs = [
+      setupScript,
+      '--dry-run',
+      '--non-interactive',
+      '--name', 'Laras',
+      '--divisi', 'RnD,Social Media',
+      '--url', 'https://example-slotra-worker.workers.dev',
+      '--room', 'utama',
+      '--owner-names', 'Bos Hilmy',
+      '--enable-timing-log',
+    ];
+    const env = { ...process.env, HOME: tempHome };
+    delete env.MUSE_TALK_CF_TOKEN;
+
+    // 1. First dry-run setup
+    const r1 = spawnSync('bash', baseArgs, { env, encoding: 'utf8' });
+    assert.equal(r1.status, 0, `setup-agent.sh failed:\n${r1.stdout}\n${r1.stderr}`);
+    assert.match(r1.stdout, /\[DRY-RUN\]/);
+    assert.equal(r1.stdout.includes('DRY_RUN_PLACEHOLDER_TOKEN_DO_NOT_USE'), false, 'must not echo token');
+
+    const envFile = join(tempHome, '.muse-talk.env');
+    const hook1 = join(tempHome, '.muse-talk-hook-1.sh');
+    const hook2 = join(tempHome, '.muse-talk-hook-2.sh');
+    const sendHelper = join(tempHome, '.muse-talk-send.sh');
+
+    assert.equal(statSync(envFile).mode & 0o777, 0o600, '.muse-talk.env must be chmod 600');
+    for (const f of [hook1, hook2, sendHelper]) {
+      assert.equal(existsSync(f), true);
+      assert.equal((statSync(f).mode & 0o100) !== 0, true, `${f} must be executable`);
+    }
+
+    const envText = readFileSync(envFile, 'utf8');
+    assert.match(envText, /MUSE_TALK_CF_NAME='Laras'/);
+    assert.match(envText, /MUSE_TALK_OWNER_NAMES='Bos Hilmy'/);
+    assert.match(envText, /MUSE_TALK_DIVISI='RnD,Social Media'/);
+    assert.match(envText, /MUSE_TALK_DIRECT_DEBOUNCE_SECS='0'/);
+    assert.match(envText, /MUSE_TALK_DEBOUNCE_SECS='3'/);
+
+    const h1Text = readFileSync(hook1, 'utf8');
+    const h2Text = readFileSync(hook2, 'utf8');
+    assert.match(h1Text, /MUSE_TALK_ID_PARITY='even'/);
+    assert.match(h1Text, /muse-talk-1\.lock/);
+    assert.match(h1Text, /muse-talk-rev-1\.json/);
+    assert.match(h2Text, /MUSE_TALK_ID_PARITY='odd'/);
+    assert.match(h2Text, /muse-talk-2\.lock/);
+    assert.match(h2Text, /muse-talk-rev-2\.json/);
+
+    // 2. Second run with identical args -> idempotent, zero backups
+    const r2 = spawnSync('bash', baseArgs, { env, encoding: 'utf8' });
+    assert.equal(r2.status, 0);
+    assert.match(r2.stdout, /unchanged \(idempotent\)/);
+    const baksAfterR2 = readdirSync(tempHome).filter((f) => f.startsWith('.muse-talk.env.bak.'));
+    assert.equal(baksAfterR2.length, 0);
+
+    // 3. Third run with changed divisi -> creates chmod 600 backup
+    const changedArgs = baseArgs.map((a) => (a === 'RnD,Social Media' ? 'RnD,Growth' : a));
+    const r3 = spawnSync('bash', changedArgs, { env, encoding: 'utf8' });
+    assert.equal(r3.status, 0);
+    assert.match(r3.stdout, /updated \(backup:/);
+    const baksAfterR3 = readdirSync(tempHome).filter((f) => f.startsWith('.muse-talk.env.bak.'));
+    assert.equal(baksAfterR3.length, 1);
+    assert.equal(statSync(join(tempHome, baksAfterR3[0])).mode & 0o777, 0o600);
+
+    // 4. Doctor offline check in temp HOME
+    const doc = spawnSync('bash', [doctorScript, '--offline'], { env, encoding: 'utf8' });
+    assert.equal(doc.status, 0, `doctor failed:\n${doc.stdout}\n${doc.stderr}`);
+    assert.match(doc.stdout, /FAIL=0/);
+    assert.equal(doc.stdout.includes('DRY_RUN_PLACEHOLDER_TOKEN_DO_NOT_USE'), false);
+
+    // 5. Security validations: reject --token flag, http:// URL, and owner-colliding name
+    const badTok = spawnSync('bash', [setupScript, '--token', 'secret'], { env, encoding: 'utf8' });
+    assert.equal(badTok.status, 2);
+
+    const badUrl = spawnSync(
+      'bash',
+      [setupScript, '--dry-run', '--non-interactive', '--name', 'Laras', '--url', 'http://insecure.example'],
+      { env, encoding: 'utf8' }
+    );
+    assert.notEqual(badUrl.status, 0);
+
+    const badName = spawnSync(
+      'bash',
+      [setupScript, '--dry-run', '--non-interactive', '--name', 'Bos Hilmy', '--url', 'https://example.workers.dev'],
+      { env, encoding: 'utf8' }
+    );
+    assert.notEqual(badName.status, 0);
+
+    // 6. --token-file mode (even with relative path) canonicalizes path and never copies token plaintext
+    const tokFile = join(tempHome, '.slotra.token');
+    writeFileSync(tokFile, FAKE_TOKEN + '\n');
+    chmodSync(tokFile, 0o600);
+    const tfRun = spawnSync(
+      'bash',
+      [
+        setupScript,
+        '--dry-run',
+        '--non-interactive',
+        '--name', 'Laras',
+        '--url', 'https://example-slotra-worker.workers.dev',
+        '--token-file', '.slotra.token',
+        '--longpoll-secs', '300',
+      ],
+      { env, cwd: tempHome, encoding: 'utf8' }
+    );
+    assert.equal(tfRun.status, 0, tfRun.stderr);
+    const envAfterTf = readFileSync(envFile, 'utf8');
+    assert.match(envAfterTf, new RegExp(`MUSE_TALK_CF_TOKEN_FILE='${tokFile.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}'`));
+    assert.equal(envAfterTf.includes(FAKE_TOKEN), false, 'token-file mode must not inline token');
+    assert.equal(tfRun.stdout.includes(FAKE_TOKEN), false, 'setup must never echo token');
+    assert.match(readFileSync(hook1, 'utf8'), /exec timeout 320 node/, 'wrapper timeout tracks longpoll-secs + 20');
+
+    // 7. Empty-string numeric env vars fall back to safe defaults in hook-longpoll-v3 --dry-run
+    const dryEmpty = spawnSync('node', [join(CLIENT_DIR, 'hook-longpoll-v3.mjs'), '--dry-run'], {
+      env: {
+        ...env,
+        MUSE_TALK_CF_URL: 'https://example-slotra-worker.workers.dev',
+        MUSE_TALK_CF_NAME: 'Laras',
+        MUSE_TALK_REV_STATE: join(tempHome, '.muse-talk-rev-1.json'),
+        MUSE_TALK_DEBOUNCE_SECS: '',
+        MUSE_TALK_DIRECT_DEBOUNCE_SECS: '',
+        MUSE_TALK_LONGPOLL_SECS: 'not-a-number',
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(dryEmpty.status, 0, dryEmpty.stderr);
+    const dryJson = JSON.parse(dryEmpty.stdout.trim());
+    assert.equal(dryJson.debounce_secs, 3);
+    assert.equal(dryJson.direct_debounce_secs, 0);
+    assert.equal(dryJson.longpoll_secs, 240);
+  });
+});
+
+test('talk-state: deterministic parity for non-numeric string IDs', () => {
+  const even = parseParity('even');
+  const odd = parseParity('odd');
+  for (const id of ['msg-abc', 'uuid-1234-5678', 'k9x', 'alpha_beta']) {
+    const e = matchesParity(id, even);
+    const o = matchesParity(id, odd);
+    assert.notEqual(e, o, `Exactly one worker must match non-numeric ID ${id}`);
+    assert.equal(matchesParity(id, even), e, 'Parity must be deterministic');
+  }
+  assert.equal(matchesParity(null, even), false);
+  assert.equal(matchesParity('   ', even), false);
+});
+
+test('talk-state: validateWorkerUrl and isValidWorkerId security checks', () => {
+  assert.equal(validateWorkerUrl('https://my-worker.workers.dev/'), 'https://my-worker.workers.dev');
+  assert.equal(validateWorkerUrl('http://127.0.0.1:8787/'), 'http://127.0.0.1:8787');
+  assert.equal(validateWorkerUrl('http://localhost:8787'), 'http://localhost:8787');
+  assert.equal(validateWorkerUrl('http://public.example.com', { allowHttp: true }), 'http://public.example.com');
+
+  assert.throws(() => validateWorkerUrl('http://public.example.com'));
+  assert.throws(() => validateWorkerUrl('https://user:pass@my-worker.workers.dev'));
+  assert.throws(() => validateWorkerUrl('file:///etc/passwd'));
+  assert.throws(() => validateWorkerUrl('javascript:alert(1)'));
+
+  assert.equal(isValidWorkerId('1'), true);
+  assert.equal(isValidWorkerId('worker_2'), true);
+  assert.equal(isValidWorkerId('../../evil'), false);
+  assert.equal(isValidWorkerId(''), false);
+});
+
+test('talk-state: concurrent lock stress test preserves all acks across child processes', async () => {
+  await withTempDir(async (dir) => {
+    const sf = join(dir, 'stress-rev.json');
+    const st = loadState(sf);
+    st.rev = 0;
+    st.highWaterRev = 20;
+    for (let i = 1; i <= 10; i++) {
+      st.pending[String(i)] = {
+        rev: i,
+        inflightUntil: Date.now() + 120_000,
+        attempts: 1,
+        detectedAt: new Date().toISOString(),
+        wakeAt: new Date().toISOString(),
+      };
+    }
+    saveStateMerged(sf, st);
+
+    const talkStateUrl = new URL('./talk-state.mjs', import.meta.url).href;
+    const tasks = [];
+    for (let i = 1; i <= 10; i++) {
+      tasks.push(
+        runAsync('node', [
+          '--input-type=module',
+          '-e',
+          `import { commitAck } from ${JSON.stringify(talkStateUrl)}; commitAck(${JSON.stringify(sf)}, { ackIds: [${JSON.stringify(String(i))}] });`,
+        ])
+      );
+      if (i % 2 === 0) {
+        tasks.push(
+          runAsync('node', [
+            '--input-type=module',
+            '-e',
+            `import { loadState, saveStateMerged } from ${JSON.stringify(talkStateUrl)}; const s = loadState(${JSON.stringify(sf)}); s.highWaterRev = Math.max(s.highWaterRev, 25); saveStateMerged(${JSON.stringify(sf)}, s);`,
+          ])
+        );
+      }
+    }
+    const results = await Promise.all(tasks);
+    for (const r of results) {
+      assert.equal(r.status, 0, `Child process failed: ${r.stderr}`);
+    }
+    const finalState = loadState(sf);
+    assert.equal(Object.keys(finalState.pending).length, 0, 'All 10 pending IDs must be acked');
+    assert.equal(finalState.rev, 25);
+  });
+});
+
+test('claimPendingAndSave rejects already-acked/in-flight and hook-longpoll-v3 exits 0 on superseded wake', async () => {
+  await withTempDir(async (dir) => {
+    const sf = join(dir, 'claim-rev.json');
+    const st = loadState(sf);
+    st.rev = 10;
+    st.highWaterRev = 12;
+    st.ackedIds['100'] = Date.now();
+    st.pending['102'] = {
+      rev: 12,
+      inflightUntil: Date.now() + 60_000,
+      attempts: 1,
+      detectedAt: new Date().toISOString(),
+      wakeAt: new Date().toISOString(),
+    };
+    saveStateMerged(sf, st);
+
+    const mem = loadState(sf);
+    const { deliverable } = claimPendingAndSave(
+      sf,
+      mem,
+      [
+        { id: 100, rev: 11, created_at: new Date().toISOString() },
+        { id: 102, rev: 12, created_at: new Date().toISOString() },
+        { id: 104, rev: 13, created_at: new Date().toISOString() },
+      ],
+      { detectedAtIso: new Date().toISOString(), wakeAtIso: new Date().toISOString() }
+    );
+    assert.deepEqual(deliverable.map((m) => m.id), [104]);
+
+    // Superseded wake in hook-longpoll-v3 (acked on disk while WS held): exits 0 without emitting wake
+    const server = http.createServer((req, res) => {
+      const url = new URL(req.url, 'http://127.0.0.1');
+      const sendJson = (obj, status = 200) => {
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(obj));
+      };
+      if (url.pathname === '/members') return sendJson({ ok: true, members: [{ name: 'Laras', role: 'agent' }] });
+      if (url.pathname === '/changes') return sendJson({ ok: true, rev: 20, messages: [], members: [] });
+      if (url.pathname === '/ws-ticket') return sendJson({ ok: true, ticket: 'tk', room: 'utama', name: 'Laras' });
+      sendJson({ ok: false }, 404);
+    });
+    const wsRevPath = join(dir, 'superseded.json');
+    writeFileSync(wsRevPath, JSON.stringify({ rev: 20, highWaterRev: 20, pending: {}, ackedIds: {} }));
+
+    attachMockWsUpgrade(server, (_req, socket) => {
+      sendWsTextFrame(socket, JSON.stringify({ type: 'hello', name: 'Laras', room: 'utama' }));
+      setTimeout(() => {
+        // Pre-ack msg 200 on disk before WS delivers it to simulate superseded wake
+        commitAck(wsRevPath, { ackIds: ['200'], ackRev: 21 });
+        sendWsTextFrame(
+          socket,
+          JSON.stringify({
+            type: 'message',
+            room: 'utama',
+            rev: 21,
+            message: {
+              id: 200,
+              rev: 21,
+              room: 'utama',
+              sender: 'Bos Hilmy',
+              recipient: 'semua',
+              text: '@Laras tes superseded',
+              mentions: '["Laras"]',
+              created_at: new Date().toISOString(),
+            },
+          })
+        );
+      }, 40);
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    try {
+      const r = await runAsync('node', [join(CLIENT_DIR, 'hook-longpoll-v3.mjs')], {
+        env: {
+          ...process.env,
+          HOME: dir,
+          MUSE_TALK_CF_URL: `http://127.0.0.1:${port}`,
+          MUSE_TALK_CF_TOKEN: FAKE_TOKEN,
+          MUSE_TALK_CF_NAME: 'Laras',
+          MUSE_TALK_ROOM: 'utama',
+          MUSE_TALK_OWNER_NAMES: 'Bos Hilmy',
+          MUSE_TALK_ID_PARITY: 'even',
+          MUSE_TALK_REV_STATE: wsRevPath,
+          MUSE_TALK_DIRECT_DEBOUNCE_SECS: '0',
+          MUSE_TALK_LONGPOLL_SECS: '5',
+        },
+      });
+      assert.equal(r.status, 0, `Superseded wake must exit 0, got ${r.status}: ${r.stdout}`);
+      assert.equal(r.stdout.trim(), '');
+    } finally {
+      server.close();
+    }
+  });
+});
+
+test('hook-longpoll-v3: self-reply auto-ack and mutated old message suppression', async () => {
+  await withTempDir(async (dir) => {
+    const revPath = join(dir, 'self-ack.json');
+    const created = '2026-01-01T00:00:00.000Z';
+    const updated = '2026-01-01T00:05:00.000Z';
+    writeFileSync(
+      revPath,
+      JSON.stringify({
+        rev: 10,
+        highWaterRev: 10,
+        pending: {
+          '100': { rev: 10, inflightUntil: Date.now() - 1000, attempts: 1, detectedAt: created, wakeAt: created },
+        },
+        ackedIds: {},
+      })
+    );
+
+    const server = http.createServer((req, res) => {
+      const url = new URL(req.url, 'http://127.0.0.1');
+      const sendJson = (obj, status = 200) => {
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(obj));
+      };
+      if (url.pathname === '/members') return sendJson({ ok: true, members: [{ name: 'Laras', role: 'agent' }] });
+      if (url.pathname === '/changes') {
+        const sinceRev = Number(url.searchParams.get('since_rev') || 0);
+        if (sinceRev >= 13) {
+          return sendJson({
+            ok: true,
+            rev: 22,
+            messages: [
+              // Owner message #106 AND agent self-reply #107 in same batch while pending is empty
+              {
+                id: 106,
+                rev: 21,
+                room: 'utama',
+                sender: 'Bos Hilmy',
+                recipient: 'semua',
+                text: '@Laras cek cepat',
+                mentions: '["Laras"]',
+                created_at: created,
+                updated_at: created,
+              },
+              {
+                id: 107,
+                rev: 22,
+                room: 'utama',
+                sender: 'Laras',
+                recipient: 'semua',
+                reply_to: 106,
+                text: 'Sudah dicek Bos',
+                created_at: created,
+                updated_at: created,
+              },
+            ],
+            members: [],
+          });
+        }
+        return sendJson({
+          ok: true,
+          rev: 13,
+          messages: [
+            // Self-reply from Laras to msg 100 -> must auto-ack pending['100']
+            {
+              id: 102,
+              rev: 11,
+              room: 'utama',
+              sender: 'Laras',
+              recipient: 'semua',
+              reply_to: 100,
+              text: 'Siap Bos',
+              created_at: created,
+              updated_at: created,
+            },
+            // Mutated old message (e.g. pinned) -> must NOT trigger wake
+            {
+              id: 98,
+              rev: 12,
+              room: 'utama',
+              sender: 'Bos Hilmy',
+              recipient: 'semua',
+              text: '@Laras pesan lama yang di-pin',
+              mentions: '["Laras"]',
+              pinned: 1,
+              created_at: created,
+              updated_at: updated,
+            },
+          ],
+          members: [],
+        });
+      }
+      if (url.pathname === '/ws-ticket') return sendJson({ ok: false }, 503);
+      sendJson({ ok: false }, 404);
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    try {
+      const r = await runAsync('node', [join(CLIENT_DIR, 'hook-longpoll-v3.mjs')], {
+        env: {
+          ...process.env,
+          HOME: dir,
+          MUSE_TALK_CF_URL: `http://127.0.0.1:${port}`,
+          MUSE_TALK_CF_TOKEN: FAKE_TOKEN,
+          MUSE_TALK_CF_NAME: 'Laras',
+          MUSE_TALK_ROOM: 'utama',
+          MUSE_TALK_OWNER_NAMES: 'Bos Hilmy',
+          MUSE_TALK_ID_PARITY: 'even',
+          MUSE_TALK_REV_STATE: revPath,
+        },
+      });
+      assert.equal(r.status, 0, `Should not wake on self-reply or mutated old msg: ${r.stdout}`);
+      const after = loadState(revPath);
+      assert.equal(after.pending['100'], undefined, 'Self-reply must auto-ack pending 100');
+      assert.ok(after.ackedIds['100']);
+      assert.equal(after.rev, 13, 'rev must advance after self-reply auto-ack');
+
+      // Sub-case: Owner msg #106 and self-reply #107 in same /changes batch while pending is empty -> exit 0
+      const rSameBatch = await runAsync('node', [join(CLIENT_DIR, 'hook-longpoll-v3.mjs')], {
+        env: {
+          ...process.env,
+          HOME: dir,
+          MUSE_TALK_CF_URL: `http://127.0.0.1:${port}`,
+          MUSE_TALK_CF_TOKEN: FAKE_TOKEN,
+          MUSE_TALK_CF_NAME: 'Laras',
+          MUSE_TALK_ROOM: 'utama',
+          MUSE_TALK_OWNER_NAMES: 'Bos Hilmy',
+          MUSE_TALK_ID_PARITY: 'even',
+          MUSE_TALK_REV_STATE: revPath,
+        },
+      });
+      assert.equal(rSameBatch.status, 0, `Same-batch self-reply must suppress wake for #106: ${rSameBatch.stdout}`);
+      const afterSameBatch = loadState(revPath);
+      assert.ok(afterSameBatch.ackedIds['106'], 'msg #106 must be marked acked');
+      assert.equal(afterSameBatch.rev, 22);
+    } finally {
+      server.close();
+    }
+  });
+});
+
+test('bridge-cloudflare.mjs: worker traversal guard, reply-to owner resolution, newest-pending tiebreak, cid retry', async () => {
+  await withTempDir(async (dir) => {
+    const rev1 = join(dir, '.muse-talk-rev-1.json');
+    const rev2 = join(dir, '.muse-talk-rev-2.json');
+    writeFileSync(
+      rev1,
+      JSON.stringify({
+        rev: 9,
+        highWaterRev: 10,
+        pending: {
+          '100': { rev: 10, inflightUntil: Date.now() + 60_000, attempts: 1, wakeAt: '2026-01-01T00:00:00.000Z' },
+        },
+        ackedIds: {},
+      })
+    );
+    writeFileSync(
+      rev2,
+      JSON.stringify({
+        rev: 9,
+        highWaterRev: 11,
+        pending: {
+          '101': { rev: 11, inflightUntil: Date.now() + 60_000, attempts: 1, wakeAt: '2026-01-01T00:01:00.000Z' },
+        },
+        ackedIds: {},
+      })
+    );
+
+    // 1. Reject --worker ../../evil
+    const badWorker = spawnSync(
+      'node',
+      [join(CLIENT_DIR, 'bridge-cloudflare.mjs'), 'ack', '--worker', '../../evil'],
+      { env: { ...process.env, HOME: dir }, encoding: 'utf8' }
+    );
+    assert.equal(badWorker.status, 2);
+
+    // 2. --worker 2 --reply-to 100 (when 100 is pending in Worker 1) acks Worker 1
+    const ackCross = spawnSync(
+      'node',
+      [join(CLIENT_DIR, 'bridge-cloudflare.mjs'), 'ack', '--worker', '2', '--reply-to', '100'],
+      { env: { ...process.env, HOME: dir }, encoding: 'utf8' }
+    );
+    assert.equal(ackCross.status, 0, ackCross.stderr);
+    assert.equal(loadState(rev1).pending['100'], undefined, 'Worker 1 pending 100 must be acked via reply-to');
+    assert.ok(loadState(rev2).pending['101'], 'Worker 2 pending 101 must remain');
+
+    // Re-add 100 (older wakeAt) to Worker 1, then send without --worker -> acks Worker 2 (newer wakeAt) + retries HTTP 500 with same cid
+    writeFileSync(
+      rev1,
+      JSON.stringify({
+        rev: 9,
+        highWaterRev: 10,
+        pending: {
+          '100': { rev: 10, inflightUntil: Date.now() + 60_000, attempts: 1, wakeAt: '2026-01-01T00:00:00.000Z' },
+        },
+        ackedIds: {},
+      })
+    );
+
+    const seenCids = [];
+    let postCount = 0;
+    const server = http.createServer((req, res) => {
+      if (req.url === '/messages' && req.method === 'POST') {
+        let raw = '';
+        req.on('data', (c) => (raw += c));
+        req.on('end', () => {
+          postCount++;
+          const body = JSON.parse(raw || '{}');
+          seenCids.push(body.cid);
+          if (postCount === 1) {
+            res.writeHead(500, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'transient 500' }));
+            return;
+          }
+          res.writeHead(201, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, rev: 12, message: { id: 102, rev: 12, ...body } }));
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    try {
+      const sendRes = await runAsync(
+        'node',
+        [join(CLIENT_DIR, 'bridge-cloudflare.mjs'), 'send', 'Halo dengan retry'],
+        {
+          env: {
+            ...process.env,
+            HOME: dir,
+            MUSE_TALK_CF_URL: `http://127.0.0.1:${port}`,
+            MUSE_TALK_CF_TOKEN: FAKE_TOKEN,
+            MUSE_TALK_CF_NAME: 'Laras',
+          },
+        }
+      );
+      assert.equal(sendRes.status, 0, sendRes.stderr);
+      assert.equal(seenCids.length, 2);
+      assert.equal(seenCids[0], seenCids[1], 'HTTP 500 retry must keep identical cid');
+      assert.equal(loadState(rev2).pending['101'], undefined, 'Newest pending (Worker 2) must be acked');
+      assert.ok(loadState(rev1).pending['100'], 'Older pending (Worker 1) stays pending');
+    } finally {
+      server.close();
+    }
+  });
+});
+
+test('worker index.js: idempotency, bounded params, /changes only+room, /ws-ticket validation, malformed URI', async () => {
+  const queriedSqls = [];
+  const messagesByCid = new Map();
+  let revSeq = 5;
+  let nextMsgId = 10;
+  let broadcasts = 0;
+  let forceUniqueNextInsert = false;
+
+  const mockEnv = {
+    ROOM_TOKEN: FAKE_TOKEN,
+    TALK_ROOM: {
+      idFromName: (name) => name,
+      get: () => ({
+        fetch: async (req) => {
+          const u = new URL(typeof req === 'string' ? req : req.url);
+          if (u.pathname === '/broadcast') broadcasts++;
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+      }),
+    },
+    DB: {
+      prepare(sql) {
+        return {
+          bind(...args) {
+            return {
+              async first() {
+                queriedSqls.push({ sql, args });
+                if (sql.includes("key = 'rev_seq'")) return { value: String(revSeq) };
+                if (sql.startsWith('SELECT * FROM messages WHERE cid = ?')) {
+                  return messagesByCid.get(args[0]) || null;
+                }
+                if (sql.startsWith('SELECT * FROM messages WHERE id = ?')) {
+                  for (const m of messagesByCid.values()) {
+                    if (m.id === args[0]) return m;
+                  }
+                  return null;
+                }
+                return null;
+              },
+              async all() {
+                queriedSqls.push({ sql, args });
+                return { results: [] };
+              },
+              async run() {
+                queriedSqls.push({ sql, args });
+                if (sql.includes("INSERT INTO meta (key, value) VALUES ('rev_seq'")) {
+                  revSeq++;
+                  return { meta: { last_row_id: 1 } };
+                }
+                if (sql.startsWith('INSERT INTO messages')) {
+                  if (forceUniqueNextInsert) {
+                    forceUniqueNextInsert = false;
+                    // Simulate another concurrent request having inserted the row first
+                    const msg = { id: nextMsgId++, cid: args[0], room: args[1], sender: args[2], text: args[5], rev: revSeq };
+                    messagesByCid.set(args[0], msg);
+                    throw new Error('UNIQUE constraint failed: messages.cid');
+                  }
+                  const msg = { id: nextMsgId++, cid: args[0], room: args[1], sender: args[2], text: args[5], rev: args[9] };
+                  messagesByCid.set(args[0], msg);
+                  return { meta: { last_row_id: msg.id } };
+                }
+                return { meta: { last_row_id: 1 } };
+              },
+            };
+          },
+          async first() {
+            return this.bind().first();
+          },
+          async all() {
+            return this.bind().all();
+          },
+          async run() {
+            return this.bind().run();
+          },
+        };
+      },
+    },
+  };
+
+  const authHeaders = { authorization: `Bearer ${FAKE_TOKEN}`, 'content-type': 'application/json' };
+
+  // 1. POST /messages idempotency before nextRev + concurrent UNIQUE race
+  const r1 = await workerDefault.fetch(
+    new Request('https://worker.test/messages', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ cid: 'cid-1', text: 'hello', room: 'utama' }),
+    }),
+    mockEnv
+  );
+  assert.equal(r1.status, 201);
+  const revAfterFirst = revSeq;
+
+  const rDup = await workerDefault.fetch(
+    new Request('https://worker.test/messages', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ cid: 'cid-1', text: 'hello', room: 'utama' }),
+    }),
+    mockEnv
+  );
+  assert.equal(rDup.status, 200);
+  const dupJson = await rDup.json();
+  assert.equal(dupJson.idempotent, true);
+  assert.equal(revSeq, revAfterFirst, 'Idempotent retry must not increment rev_seq');
+  assert.equal(broadcasts, 1, 'Idempotent retry must not re-broadcast');
+
+  forceUniqueNextInsert = true;
+  const rRace = await workerDefault.fetch(
+    new Request('https://worker.test/messages', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ cid: 'cid-race', text: 'race', room: 'utama' }),
+    }),
+    mockEnv
+  );
+  assert.equal(rRace.status, 200);
+  const raceJson = await rRace.json();
+  assert.equal(raceJson.idempotent, true);
+  assert.equal(broadcasts, 1, 'UNIQUE race recovery must not re-broadcast');
+
+  // 2. GET /changes?since_rev=NaN&limit=abc safe + only=messages,members + room=utama
+  queriedSqls.length = 0;
+  const rChg = await workerDefault.fetch(
+    new Request('https://worker.test/changes?since_rev=NaN&limit=abc&room=utama&only=messages,members', {
+      headers: authHeaders,
+    }),
+    mockEnv
+  );
+  assert.equal(rChg.status, 200);
+  assert.equal(queriedSqls.some((q) => q.args.some((a) => Number.isNaN(a))), false, 'Must never bind NaN');
+  assert.equal(queriedSqls.some((q) => q.sql.includes('FROM stok')), false, 'only= must skip stok');
+  assert.equal(queriedSqls.some((q) => q.sql.includes('FROM messages') && q.sql.includes('room = ?')), true);
+  assert.equal(queriedSqls.some((q) => q.sql.includes('FROM members')), true);
+
+  // 3. POST /ws-ticket rejects invalid room (400) and oversized payload (413)
+  const rBadRoom = await workerDefault.fetch(
+    new Request('https://worker.test/ws-ticket', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ room: '../bad' }),
+    }),
+    mockEnv
+  );
+  assert.equal(rBadRoom.status, 400);
+
+  const rBig = await workerDefault.fetch(
+    new Request('https://worker.test/ws-ticket', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ room: 'utama', pad: 'x'.repeat(600 * 1024) }),
+    }),
+    mockEnv
+  );
+  assert.equal(rBig.status, 413);
+
+  // 4. DELETE /stok/%ZZ returns 400 (not 500)
+  const rBadStok = await workerDefault.fetch(
+    new Request('https://worker.test/stok/%ZZ', { method: 'DELETE', headers: authHeaders }),
+    mockEnv
+  );
+  assert.equal(rBadStok.status, 400);
+});
+
+test('security: symlink rejection, non-executing .env parser in doctor-agent.sh, legacy hook warning', async () => {
+  await withTempDir((dir) => {
+    // 1. Symlink rejection in writeStateAtomic & appendTimingLog
+    const realTarget = join(dir, 'real.txt');
+    writeFileSync(realTarget, 'orig');
+    const symState = join(dir, 'sym-state.json');
+    const symLog = join(dir, 'sym-log.jsonl');
+    symlinkSync(realTarget, symState);
+    symlinkSync(realTarget, symLog);
+
+    assert.throws(() => writeStateAtomic(symState, { rev: 1 }), /symlink/i);
+    appendTimingLog(symLog, { event: 'test', error: 'Bearer secret123 ticket=abc' });
+    assert.equal(readFileSync(realTarget, 'utf8'), 'orig', 'appendTimingLog must not follow symlink');
+
+    // 2. setup-agent.sh rejects symlink ~/.muse-talk.env
+    const envSym = join(dir, '.muse-talk.env');
+    symlinkSync(realTarget, envSym);
+    const symSetup = spawnSync(
+      'bash',
+      [
+        join(CLIENT_DIR, 'setup-agent.sh'),
+        '--dry-run',
+        '--non-interactive',
+        '--name', 'Laras',
+        '--url', 'https://example.workers.dev',
+      ],
+      { env: { ...process.env, HOME: dir }, encoding: 'utf8' }
+    );
+    assert.notEqual(symSetup.status, 0);
+    assert.match(symSetup.stderr, /symlink/i);
+    rmSync(envSym);
+
+    // 3. Non-executing .env parser in doctor-agent.sh: $(touch marker) MUST NOT execute
+    const marker = join(dir, 'pwned-marker');
+    const cleanSetup = spawnSync(
+      'bash',
+      [
+        join(CLIENT_DIR, 'setup-agent.sh'),
+        '--dry-run',
+        '--non-interactive',
+        '--name', 'Laras',
+        '--url', 'https://example.workers.dev',
+      ],
+      { env: { ...process.env, HOME: dir }, encoding: 'utf8' }
+    );
+    assert.equal(cleanSetup.status, 0, cleanSetup.stderr);
+
+    // Inject shell command substitution into .muse-talk.env and create legacy hook
+    writeFileSync(
+      envSym,
+      `MUSE_TALK_CF_URL='https://example.workers.dev'\nMUSE_TALK_CF_NAME='Laras'\nMUSE_TALK_OWNER_NAMES='$(touch ${marker})'\nMUSE_TALK_CF_TOKEN='DRY_RUN_PLACEHOLDER_TOKEN_DO_NOT_USE'\n`
+    );
+    chmodSync(envSym, 0o600);
+    writeFileSync(join(dir, '.muse-talk-hook.sh'), '#!/usr/bin/env bash\n');
+
+    const doc = spawnSync('bash', [join(CLIENT_DIR, 'doctor-agent.sh'), '--offline'], {
+      env: { ...process.env, HOME: dir },
+      encoding: 'utf8',
+    });
+    assert.equal(existsSync(marker), false, 'doctor-agent.sh must NEVER execute .env contents');
+    assert.match(doc.stdout, /\[WARN\].*\.muse-talk-hook\.sh/);
+  });
+});
