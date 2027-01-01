@@ -24,13 +24,17 @@ ROOM_SET=0
 OWNER_NAMES="Owner"
 OWNER_NAMES_SET=0
 IGNORE_SENDERS=""
-DEBOUNCE_SECS="3"
+DEBOUNCE_SECS="1.5"
+OWNER_BROADCAST_DEBOUNCE_SECS="0.3"
 DIRECT_DEBOUNCE_SECS="0"
 LONGPOLL_SECS="240"
 INFLIGHT_SECS="120"
-MAX_RETRIES="2"
-MEMBERS_CACHE_SECS="300"
-ENABLE_TIMING_LOG=0
+ACK_BEFORE_WAKE="1"
+SERVER_CLAIM="1"
+MAX_RETRIES="1"
+MEMBERS_CACHE_SECS="1800"
+USE_DAEMON="0"
+ENABLE_TIMING_LOG=1
 TIMING_LOG_PATH=""
 TOKEN_FILE=""
 USE_KEYRING=0
@@ -53,11 +57,17 @@ Options:
   --room <ROOM>                 Room ID (default: utama)
   --owner-names <NAMES>         Comma-separated Owner display names (default: "Owner")
   --ignore-senders <NAMES>      Extra ignored sender names (comma-separated, optional)
-  --debounce-secs <N>           Burst debounce seconds for broadcast/non-direct (default: 3)
+  --debounce-secs <N>           Burst debounce seconds for bare mention/fallback (default: 1.5)
+  --owner-broadcast-debounce-secs <N>
+                                Debounce seconds for Owner broadcasts (default: 0.3)
   --direct-debounce-secs <N>    Fast debounce seconds for direct @AgentName mentions (default: 0)
+  --ack-before-wake <0|1>       Commit rev/claim before wake (1=default, 0=hold-until-ack)
+  --enable-daemon               Enable persistent single-WS daemon (ws-daemon.mjs)
+  --disable-daemon              Disable persistent single-WS daemon (default)
   --longpoll-secs <N>           WebSocket hold duration per hook run in seconds (default: 240)
   --inflight-secs <N>           In-flight dedupe TTL in seconds (default: 120)
-  --enable-timing-log           Enable privacy-safe JSONL timing log (~/.muse-talk-timing.jsonl)
+  --enable-timing-log           Enable privacy-safe JSONL timing log (default: enabled)
+  --disable-timing-log          Disable privacy-safe JSONL timing log
   --timing-log <PATH>           Custom path for JSONL timing log (implies --enable-timing-log)
   --token-file <PATH>           Read token from chmod-600 file (referenced, never echoed)
   --use-keyring                 Store/read token via Linux secret-tool keyring (if available)
@@ -99,10 +109,15 @@ while [[ $# -gt 0 ]]; do
     --owner-names) OWNER_NAMES="${2:-}"; OWNER_NAMES_SET=1; shift 2 ;;
     --ignore-senders) IGNORE_SENDERS="${2:-}"; shift 2 ;;
     --debounce-secs) DEBOUNCE_SECS="${2:-}"; shift 2 ;;
+    --owner-broadcast-debounce-secs) OWNER_BROADCAST_DEBOUNCE_SECS="${2:-}"; shift 2 ;;
     --direct-debounce-secs) DIRECT_DEBOUNCE_SECS="${2:-}"; shift 2 ;;
+    --ack-before-wake) ACK_BEFORE_WAKE="${2:-}"; shift 2 ;;
+    --enable-daemon) USE_DAEMON="1"; shift ;;
+    --disable-daemon) USE_DAEMON="0"; shift ;;
     --longpoll-secs) LONGPOLL_SECS="${2:-}"; shift 2 ;;
     --inflight-secs) INFLIGHT_SECS="${2:-}"; shift 2 ;;
     --enable-timing-log) ENABLE_TIMING_LOG=1; shift ;;
+    --disable-timing-log) ENABLE_TIMING_LOG=0; TIMING_LOG_PATH=""; shift ;;
     --timing-log) ENABLE_TIMING_LOG=1; TIMING_LOG_PATH="${2:-}"; shift 2 ;;
     --token-file) TOKEN_FILE="${2:-}"; shift 2 ;;
     --use-keyring) USE_KEYRING=1; shift ;;
@@ -348,12 +363,16 @@ if [[ ! "$ROOM" =~ ^[A-Za-z0-9_-]{1,32}$ ]]; then
   echo "ERROR: Invalid room ID '${ROOM}'. Use 1-32 chars [A-Za-z0-9_-]." >&2
   exit 1
 fi
-for nval in "$DEBOUNCE_SECS" "$DIRECT_DEBOUNCE_SECS"; do
+for nval in "$DEBOUNCE_SECS" "$OWNER_BROADCAST_DEBOUNCE_SECS" "$DIRECT_DEBOUNCE_SECS"; do
   if ! is_nonneg_number "$nval"; then
     echo "ERROR: Debounce value must be a non-negative number (found: '${nval}')." >&2
     exit 1
   fi
 done
+if [[ "$ACK_BEFORE_WAKE" != "0" && "$ACK_BEFORE_WAKE" != "1" ]]; then
+  echo "ERROR: --ack-before-wake must be 0 or 1 (found: '${ACK_BEFORE_WAKE}')." >&2
+  exit 1
+fi
 for ival in "$LONGPOLL_SECS" "$INFLIGHT_SECS"; do
   if ! is_pos_int "$ival"; then
     echo "ERROR: Duration must be a positive integer (found: '${ival}')." >&2
@@ -490,9 +509,13 @@ trap 'rm -f "$TMP_ENV"' EXIT
   printf 'MUSE_TALK_LONGPOLL_SECS=%s\n' "$(shell_quote "$LONGPOLL_SECS")"
   printf 'MUSE_TALK_INFLIGHT_SECS=%s\n' "$(shell_quote "$INFLIGHT_SECS")"
   printf 'MUSE_TALK_DEBOUNCE_SECS=%s\n' "$(shell_quote "$DEBOUNCE_SECS")"
+  printf 'MUSE_TALK_OWNER_BROADCAST_DEBOUNCE_SECS=%s\n' "$(shell_quote "$OWNER_BROADCAST_DEBOUNCE_SECS")"
   printf 'MUSE_TALK_DIRECT_DEBOUNCE_SECS=%s\n' "$(shell_quote "$DIRECT_DEBOUNCE_SECS")"
+  printf 'MUSE_TALK_ACK_BEFORE_WAKE=%s\n' "$(shell_quote "$ACK_BEFORE_WAKE")"
+  printf 'MUSE_TALK_SERVER_CLAIM=%s\n' "$(shell_quote "$SERVER_CLAIM")"
   printf 'MUSE_TALK_MAX_RETRIES=%s\n' "$(shell_quote "$MAX_RETRIES")"
   printf 'MUSE_TALK_MEMBERS_CACHE_SECS=%s\n' "$(shell_quote "$MEMBERS_CACHE_SECS")"
+  printf 'MUSE_TALK_USE_DAEMON=%s\n' "$(shell_quote "$USE_DAEMON")"
   if [[ -n "$TIMING_LOG_PATH" ]]; then
     printf 'MUSE_TALK_TIMING_LOG=%s\n' "$(shell_quote "$TIMING_LOG_PATH")"
   else
@@ -648,9 +671,18 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "  Worker 2: ${W2_OUT}"
 else
   echo "[verify] Stopping stale Slotra Talk listeners for current user (if any)..."
+  pkill -u "$(id -un)" -f 'hook-longpoll\.mjs' 2>/dev/null || true
   pkill -u "$(id -un)" -f 'hook-longpoll-v2\.mjs' 2>/dev/null || true
   pkill -u "$(id -un)" -f 'listen-cloudflare\.mjs' 2>/dev/null || true
   pkill -u "$(id -un)" -f 'hook-longpoll-v3\.mjs' 2>/dev/null || true
+  pkill -u "$(id -un)" -f 'ws-daemon\.mjs' 2>/dev/null || true
+
+  if [[ -e "${HOME}/.muse-talk-hook.sh" && ! -L "${HOME}/.muse-talk-hook.sh" ]]; then
+    DISABLED_LEGACY="${HOME}/.muse-talk-hook.sh.disabled.$(date +%Y%m%d-%H%M%S)"
+    mv "${HOME}/.muse-talk-hook.sh" "$DISABLED_LEGACY"
+    chmod -x "$DISABLED_LEGACY" 2>/dev/null || true
+    echo "[verify] Disabled legacy hook: ${HOME}/.muse-talk-hook.sh -> ${DISABLED_LEGACY} (prevents double replies)"
+  fi
 
   echo "[verify] Running doctor-agent.sh..."
   if [[ -f "${CLIENT_DIR}/doctor-agent.sh" ]]; then
@@ -665,7 +697,7 @@ cat <<EOF
 
 Hook 1 (Worker 1 — even message IDs):
   - Command  : ${HOOK1_FILE}
-  - Interval : 5s
+  - Interval : 5s (or 1s if Muse supports it, especially with --enable-daemon for fastest post-wake recovery)
   - Timeout  : 300s
   - Trigger  : exit code 10
   - Delivery : dedicated side-chat "muse-talk"
@@ -682,7 +714,7 @@ Hook 1 (Worker 1 — even message IDs):
 
 Hook 2 (Worker 2 — odd message IDs):
   - Command  : ${HOOK2_FILE}
-  - Interval : 5s
+  - Interval : 5s (or 1s if Muse supports it, especially with --enable-daemon for fastest post-wake recovery)
   - Timeout  : 300s
   - Trigger  : exit code 10
   - Delivery : dedicated side-chat "muse-talk-2"

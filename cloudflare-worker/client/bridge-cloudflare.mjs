@@ -12,6 +12,7 @@ import { pathToFileURL } from 'node:url';
 import {
   appendTimingLog,
   commitAck,
+  computeDeterministicCid,
   isValidWorkerId,
   loadState,
   validateWorkerUrl,
@@ -66,8 +67,29 @@ export function createClient({ baseUrl, token, name = '', timeoutMs = 15_000 } =
   return {
     health: async () => (await request('GET', '/health')).data,
     fingerprint: async () => (await request('GET', '/fingerprint')).data,
-    wsTicket: async ({ room = 'utama' } = {}) =>
-      (await request('POST', '/ws-ticket', { room, name })).data,
+    wsTicket: async ({ room = 'utama', includeChanges = false, sinceRev = 0, compact = false } = {}) =>
+      (
+        await request('POST', '/ws-ticket', {
+          room,
+          name,
+          ...(includeChanges ? { include_changes: true, since_rev: sinceRev, compact } : {}),
+        })
+      ).data,
+    claimsAck: async ({ room = 'utama', agent = name, messageIds = [], workerId = '' } = {}) => {
+      try {
+        return (
+          await request('POST', '/claims/ack', {
+            room,
+            agent,
+            message_ids: messageIds,
+            worker_id: workerId || '',
+          })
+        ).data;
+      } catch (err) {
+        if (err && err.status === 404) return { ok: true, skipped: true };
+        throw err;
+      }
+    },
     changesAll: async (sinceRev = 0, { maxPages = 50 } = {}) => {
       let cursor = sinceRev;
       const all = { messages: [], members: [], stok: [], reactions: [], votes: [], rev: cursor };
@@ -144,6 +166,7 @@ function parseCliArgs(argv) {
     ackIds: [],
     ackRev: 0,
     cid: '',
+    allowDuplicate: false,
     noAck: false,
     stdin: false,
     positionals: [],
@@ -174,6 +197,8 @@ function parseCliArgs(argv) {
       if (Number.isFinite(n) && n >= 0) opts.ackRev = Math.trunc(n);
     } else if (a === '--cid' && argv[i + 1]) {
       opts.cid = String(argv[++i]).trim();
+    } else if (a === '--allow-duplicate') {
+      opts.allowDuplicate = true;
     } else if (a === '--no-ack') {
       opts.noAck = true;
     } else if (a === '--stdin') {
@@ -280,6 +305,17 @@ if (isMainModule()) {
       state_path: p,
       ...commitAck(p, { ackIds, ackRev: opts.ackRev, maxRetries }),
     }));
+    if (process.env.MUSE_TALK_CF_URL && process.env.MUSE_TALK_CF_TOKEN && ackIds.length > 0) {
+      try {
+        const ackClient = createClient({
+          baseUrl: process.env.MUSE_TALK_CF_URL,
+          token: process.env.MUSE_TALK_CF_TOKEN,
+          name: process.env.MUSE_TALK_CF_NAME || 'Muse-1',
+          timeoutMs: Math.max(2000, Number(process.env.MUSE_TALK_HTTP_TIMEOUT_MS || 15_000)),
+        });
+        await ackClient.claimsAck({ room: opts.room, messageIds: ackIds, workerId: opts.worker });
+      } catch {}
+    }
     console.log(JSON.stringify({ ok: true, acked: results }, null, 2));
     process.exit(0);
   }
@@ -312,6 +348,16 @@ if (isMainModule()) {
     }
     const sendStartedAtMs = Date.now();
     const sendStartedAtIso = new Date(sendStartedAtMs).toISOString();
+    const effectiveCid =
+      opts.cid ||
+      (opts.replyTo != null && !opts.allowDuplicate
+        ? computeDeterministicCid({
+            name: process.env.MUSE_TALK_CF_NAME || 'Muse-1',
+            room: opts.room,
+            replyTo: opts.replyTo,
+            text,
+          })
+        : '');
     let res;
     try {
       res = await client.send({
@@ -320,7 +366,7 @@ if (isMainModule()) {
         room: opts.room,
         mentions: opts.mentions,
         replyTo: opts.replyTo,
-        ...(opts.cid ? { cid: opts.cid } : {}),
+        ...(effectiveCid ? { cid: effectiveCid } : {}),
       });
     } catch (err) {
       const sendDoneAtMs = Date.now();
@@ -340,7 +386,7 @@ if (isMainModule()) {
     const sendDoneAtMs = Date.now();
     const sendDoneAtIso = new Date(sendDoneAtMs).toISOString();
 
-    let ackSummary = { ackedIds: [], detectedAt: null, wakeAt: null };
+    let ackSummary = { ackedIds: [], msgCreatedAt: null, detectedAt: null, wakeAt: null };
     if (!opts.noAck) {
       const ackPaths = resolveAckStatePaths(opts);
       const ackIds = [...opts.ackIds, ...(opts.replyTo != null ? [opts.replyTo] : [])];
@@ -352,6 +398,9 @@ if (isMainModule()) {
           maxRetries,
         });
         ackSummary.ackedIds.push(...r.ackedIds);
+        if (r.msgCreatedAt && (!ackSummary.msgCreatedAt || r.msgCreatedAt < ackSummary.msgCreatedAt)) {
+          ackSummary.msgCreatedAt = r.msgCreatedAt;
+        }
         if (r.detectedAt && (!ackSummary.detectedAt || r.detectedAt < ackSummary.detectedAt)) {
           ackSummary.detectedAt = r.detectedAt;
         }
@@ -361,6 +410,7 @@ if (isMainModule()) {
       }
     }
 
+    const createdMs = ackSummary.msgCreatedAt ? Date.parse(ackSummary.msgCreatedAt) : NaN;
     const wakeMs = ackSummary.wakeAt ? Date.parse(ackSummary.wakeAt) : NaN;
     const detectedMs = ackSummary.detectedAt ? Date.parse(ackSummary.detectedAt) : NaN;
     appendTimingLog(timingLogPath, {
@@ -372,13 +422,23 @@ if (isMainModule()) {
       reply_to: opts.replyTo,
       acked_ids: ackSummary.ackedIds,
       attempts: res._attempts || 1,
+      idempotent: Boolean(res.idempotent),
+      msg_created_at: ackSummary.msgCreatedAt,
       detected_at: ackSummary.detectedAt,
       wake_at: ackSummary.wakeAt,
+      ack_sent_at: sendDoneAtIso,
       send_started_at: sendStartedAtIso,
       send_done_at: sendDoneAtIso,
       send_ms: Math.max(0, sendDoneAtMs - sendStartedAtMs),
+      ...(Number.isFinite(createdMs) && Number.isFinite(detectedMs)
+        ? { created_to_detect_ms: Math.max(0, detectedMs - createdMs) }
+        : {}),
+      ...(Number.isFinite(detectedMs) && Number.isFinite(wakeMs)
+        ? { detect_to_wake_ms: Math.max(0, wakeMs - detectedMs) }
+        : {}),
       ...(Number.isFinite(wakeMs) ? { wake_to_send_ms: Math.max(0, sendStartedAtMs - wakeMs) } : {}),
       ...(Number.isFinite(detectedMs) ? { detect_to_done_ms: Math.max(0, sendDoneAtMs - detectedMs) } : {}),
+      ...(Number.isFinite(createdMs) ? { created_to_ack_ms: Math.max(0, sendDoneAtMs - createdMs) } : {}),
     });
 
     const out = { ...res };
@@ -392,7 +452,12 @@ if (isMainModule()) {
     const fp = await client.fingerprint();
     const fpMs = Date.now() - t1;
     const t2 = Date.now();
-    const tk = await client.wsTicket({ room: opts.room });
+    const tk = await client.wsTicket({
+      room: opts.room,
+      includeChanges: true,
+      sinceRev: Number(fp?.rev || 0),
+      compact: true,
+    });
     const tkMs = Date.now() - t2;
     console.log(
       JSON.stringify({
@@ -409,6 +474,7 @@ if (isMainModule()) {
           ok: Boolean(tk?.ok && tk?.ticket),
           room: tk?.room,
           name: tk?.name,
+          combined_ticket: Boolean(Array.isArray(tk?.messages)),
           ms: tkMs,
         },
       })

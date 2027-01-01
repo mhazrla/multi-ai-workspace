@@ -8,6 +8,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import net from 'node:net';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
@@ -31,17 +32,21 @@ import {
   claimPendingAndSave,
   classifyMessage,
   commitAck,
+  computeDeterministicCid,
+  detectLegacyArtifacts,
+  inferParity,
   isValidWorkerId,
   loadState,
   matchesParity,
   parseListLower,
   parseParity,
   pruneAndRecomputeRev,
+  resolveDebounceMs,
   saveStateMerged,
   validateWorkerUrl,
   writeStateAtomic,
 } from './talk-state.mjs';
-import workerDefault from '../src/index.js';
+import workerDefault, { TalkRoom } from '../src/index.js';
 
 const CLIENT_DIR = dirname(fileURLToPath(import.meta.url));
 const FAKE_TOKEN = 'test_fake_token_not_real_1234567890';
@@ -105,7 +110,7 @@ test('syntax: bash -n on shell scripts and node --check on JS modules', () => {
   for (const sh of ['setup-agent.sh', 'doctor-agent.sh', 'setup-muse-vm.sh']) {
     execFileSync('bash', ['-n', join(CLIENT_DIR, sh)], { stdio: 'pipe' });
   }
-  for (const js of ['talk-state.mjs', 'hook-longpoll-v3.mjs', 'bridge-cloudflare.mjs', 'test-agent-setup.mjs']) {
+  for (const js of ['talk-state.mjs', 'ws-daemon.mjs', 'hook-longpoll-v3.mjs', 'bridge-cloudflare.mjs', 'test-agent-setup.mjs']) {
     execFileSync('node', ['--check', join(CLIENT_DIR, js)], { stdio: 'pipe' });
   }
 });
@@ -349,6 +354,7 @@ test('e2e localhost mock: 2-worker parity, rev-hold-until-ack, no-duplicate, and
         MUSE_TALK_ROOM: 'utama',
         MUSE_TALK_OWNER_NAMES: 'Owner',
         MUSE_TALK_DIVISI: 'Research,Content',
+        MUSE_TALK_ACK_BEFORE_WAKE: '0',
         MUSE_TALK_TIMING_LOG: timingPath,
       };
 
@@ -543,6 +549,7 @@ test('e2e localhost WS: direct mention wakes immediately (0s debounce) while bro
         MUSE_TALK_REV_STATE: revPath,
         MUSE_TALK_DEBOUNCE_SECS: '0.4',
         MUSE_TALK_DIRECT_DEBOUNCE_SECS: '0',
+        MUSE_TALK_ACK_BEFORE_WAKE: '0',
         MUSE_TALK_LONGPOLL_SECS: '10',
       };
 
@@ -624,7 +631,9 @@ test('setup-agent.sh --dry-run + idempotency + backup + doctor-agent.sh --offlin
     assert.match(envText, /MUSE_TALK_OWNER_NAMES='Owner'/);
     assert.match(envText, /MUSE_TALK_DIVISI='Research,Content'/);
     assert.match(envText, /MUSE_TALK_DIRECT_DEBOUNCE_SECS='0'/);
-    assert.match(envText, /MUSE_TALK_DEBOUNCE_SECS='3'/);
+    assert.match(envText, /MUSE_TALK_OWNER_BROADCAST_DEBOUNCE_SECS='0\.3'/);
+    assert.match(envText, /MUSE_TALK_DEBOUNCE_SECS='1\.5'/);
+    assert.match(envText, /MUSE_TALK_ACK_BEFORE_WAKE='1'/);
 
     const h1Text = readFileSync(hook1, 'utf8');
     const h2Text = readFileSync(hook2, 'utf8');
@@ -714,8 +723,10 @@ test('setup-agent.sh --dry-run + idempotency + backup + doctor-agent.sh --offlin
     });
     assert.equal(dryEmpty.status, 0, dryEmpty.stderr);
     const dryJson = JSON.parse(dryEmpty.stdout.trim());
-    assert.equal(dryJson.debounce_secs, 3);
+    assert.equal(dryJson.debounce_secs, 1.5);
+    assert.equal(dryJson.owner_broadcast_debounce_secs, 0.3);
     assert.equal(dryJson.direct_debounce_secs, 0);
+    assert.equal(dryJson.ack_before_wake, true);
     assert.equal(dryJson.longpoll_secs, 240);
   });
 });
@@ -1365,5 +1376,725 @@ test('security: symlink rejection, non-executing .env parser in doctor-agent.sh,
     });
     assert.equal(existsSync(marker), false, 'doctor-agent.sh must NEVER execute .env contents');
     assert.match(doc.stdout, /\[WARN\].*\.muse-talk-hook\.sh/);
+  });
+});
+
+function onWsClientTextFrames(socket, onText) {
+  let buf = Buffer.alloc(0);
+  socket.on('data', (chunk) => {
+    buf = Buffer.concat([buf, chunk]);
+    while (buf.length >= 2) {
+      const b0 = buf[0];
+      const b1 = buf[1];
+      const opcode = b0 & 0x0f;
+      const masked = (b1 & 0x80) !== 0;
+      let len = b1 & 0x7f;
+      let offset = 2;
+      if (len === 126) {
+        if (buf.length < 4) return;
+        len = buf.readUInt16BE(2);
+        offset = 4;
+      } else if (len === 127) {
+        if (buf.length < 10) return;
+        len = Number(buf.readBigUInt64BE(2));
+        offset = 10;
+      }
+      const maskLen = masked ? 4 : 0;
+      if (buf.length < offset + maskLen + len) return;
+      const mask = masked ? buf.subarray(offset, offset + 4) : null;
+      const payload = Buffer.from(buf.subarray(offset + maskLen, offset + maskLen + len));
+      if (mask) {
+        for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4];
+      }
+      buf = buf.subarray(offset + maskLen + len);
+      if (opcode === 0x8) {
+        try { socket.end(); } catch {}
+        return;
+      }
+      if (opcode === 0x1) {
+        onText(payload.toString('utf8'));
+      }
+    }
+  });
+}
+
+test('worker index.js: POST /claims & /claims/ack (D1 fallback + DO arbiter), TalkRoom WS claim/ack, combined /ws-ticket, compact SQL, ROOM_TOKEN fast auth, replyTo auto-ack', async () => {
+  // 1. D1 fallback for POST /claims & /claims/ack (no TALK_ROOM binding)
+  const claimsMap = new Map();
+  const queriedSqls = [];
+  let revSeq = 10;
+  let nextMsgId = 200;
+
+  const d1Env = {
+    ROOM_TOKEN: FAKE_TOKEN,
+    DB: {
+      prepare(sql) {
+        return {
+          bind(...args) {
+            return {
+              async first() {
+                queriedSqls.push({ sql, args });
+                if (sql.includes("key = 'rev_seq'")) return { value: String(revSeq) };
+                if (sql.startsWith('SELECT status FROM message_claims')) {
+                  const row = claimsMap.get(`${args[0]}:${args[1]}`);
+                  return row ? { status: row.status } : null;
+                }
+                if (sql.startsWith('SELECT * FROM messages WHERE cid = ?')) return null;
+                return null;
+              },
+              async all() {
+                queriedSqls.push({ sql, args });
+                return { results: [] };
+              },
+              async run() {
+                queriedSqls.push({ sql, args });
+                if (sql.includes("INSERT INTO meta (key, value) VALUES ('rev_seq'")) {
+                  revSeq++;
+                  return { meta: { last_row_id: 1 } };
+                }
+                if (sql.startsWith('INSERT INTO message_claims')) {
+                  const isAckUpsert = sql.includes("VALUES (?, ?, ?, 'acked'");
+                  const agentLower = args[0];
+                  const msgId = args[1];
+                  const workerId = args[2];
+                  const status = isAckUpsert ? 'acked' : args[3];
+                  const claimedAt = isAckUpsert ? args[3] : args[4];
+                  const expiresAt = isAckUpsert ? args[4] : args[5];
+                  const ackedAt = isAckUpsert ? args[5] : args[6];
+                  const key = `${agentLower}:${msgId}`;
+                  const existing = claimsMap.get(key);
+                  if (!existing || isAckUpsert || (existing.status !== 'acked' && existing.expires_at <= claimedAt)) {
+                    claimsMap.set(key, {
+                      agent_name: agentLower,
+                      message_id: msgId,
+                      worker_id: workerId || existing?.worker_id || '',
+                      status,
+                      claimed_at: claimedAt,
+                      expires_at: expiresAt,
+                      acked_at: ackedAt,
+                    });
+                    return { meta: { changes: 1 } };
+                  }
+                  return { meta: { changes: 0 } };
+                }
+                if (sql.startsWith('INSERT INTO messages')) {
+                  return { meta: { last_row_id: nextMsgId++ } };
+                }
+                return { meta: { last_row_id: 1, changes: 1 } };
+              },
+            };
+          },
+          async first() { return this.bind().first(); },
+          async all() { return this.bind().all(); },
+          async run() { return this.bind().run(); },
+        };
+      },
+    },
+  };
+
+  const authHeaders = { authorization: `Bearer ${FAKE_TOKEN}`, 'content-type': 'application/json' };
+
+  // Two workers race to claim message 100
+  const c1 = await workerDefault.fetch(
+    new Request('https://worker.test/claims', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ room: 'utama', agent: 'NewAgent', worker_id: '1', message_ids: [100], ttl_secs: 60 }),
+    }),
+    d1Env
+  );
+  const c1Json = await c1.json();
+  assert.deepEqual(c1Json.claimed, [100]);
+  assert.deepEqual(c1Json.skipped, []);
+
+  // ROOM_TOKEN authenticates without hitting D1 tokens table
+  assert.equal(
+    queriedSqls.some((q) => q.sql.toLowerCase().includes('from tokens')),
+    false,
+    'ROOM_TOKEN must authenticate without querying D1 tokens table'
+  );
+
+  const c2 = await workerDefault.fetch(
+    new Request('https://worker.test/claims', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ room: 'utama', agent: 'NewAgent', worker_id: '2', message_ids: [100], ttl_secs: 60 }),
+    }),
+    d1Env
+  );
+  const c2Json = await c2.json();
+  assert.deepEqual(c2Json.claimed, []);
+  assert.deepEqual(c2Json.skipped, [{ id: 100, reason: 'already_claimed' }]);
+
+  // Acking permanently blocks re-claim even if expires_at is in the past
+  const ackRes = await workerDefault.fetch(
+    new Request('https://worker.test/claims/ack', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ room: 'utama', agent: 'NewAgent', worker_id: '1', message_ids: [100] }),
+    }),
+    d1Env
+  );
+  assert.equal(ackRes.status, 200);
+  claimsMap.get('newagent:100').expires_at = '2000-01-01T00:00:00.000Z';
+
+  const cAfterAck = await workerDefault.fetch(
+    new Request('https://worker.test/claims', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ room: 'utama', agent: 'NewAgent', worker_id: '2', message_ids: [100], ttl_secs: 60 }),
+    }),
+    d1Env
+  );
+  const cAfterAckJson = await cAfterAck.json();
+  assert.deepEqual(cAfterAckJson.claimed, []);
+  assert.deepEqual(cAfterAckJson.skipped, [{ id: 100, reason: 'already_acked' }]);
+
+  // Expired claim WITHOUT ack CAN be re-claimed
+  await workerDefault.fetch(
+    new Request('https://worker.test/claims', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ room: 'utama', agent: 'NewAgent', worker_id: '1', message_ids: [105], ttl_secs: 60 }),
+    }),
+    d1Env
+  );
+  claimsMap.get('newagent:105').expires_at = '2000-01-01T00:00:00.000Z';
+  const cReclaim = await workerDefault.fetch(
+    new Request('https://worker.test/claims', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ room: 'utama', agent: 'NewAgent', worker_id: '2', message_ids: [105], ttl_secs: 60 }),
+    }),
+    d1Env
+  );
+  const cReclaimJson = await cReclaim.json();
+  assert.deepEqual(cReclaimJson.claimed, [105]);
+
+  // 2. TalkRoom DO arbiter + WS inline claim/ack + hello.capabilities
+  const doStorage = new Map();
+  const mockDoCtx = {
+    storage: {
+      async get(k) { return doStorage.get(k); },
+      async put(k, v) { doStorage.set(k, v); },
+      async delete(k) { doStorage.delete(k); },
+      async list({ prefix = '' } = {}) {
+        const out = new Map();
+        for (const [k, v] of doStorage.entries()) {
+          if (k.startsWith(prefix)) out.set(k, v);
+        }
+        return out;
+      },
+    },
+    getWebSockets() { return []; },
+  };
+  const roomObj = new TalkRoom(mockDoCtx, d1Env);
+  const wsSent = [];
+  const mockWs = {
+    deserializeAttachment: () => ({ name: 'NewAgent', role: 'agent', room: 'utama', isLegacyRoomToken: false }),
+    send: (s) => wsSent.push(JSON.parse(s)),
+  };
+  await roomObj.webSocketMessage(mockWs, JSON.stringify({ type: 'claim', req_id: 'r1', message_ids: [300], worker_id: '1', ttl_secs: 60 }));
+  await roomObj.webSocketMessage(mockWs, JSON.stringify({ type: 'claim', req_id: 'r2', message_ids: [300], worker_id: '2', ttl_secs: 60 }));
+  await roomObj.webSocketMessage(mockWs, JSON.stringify({ type: 'ack', req_id: 'r3', message_ids: [300], worker_id: '1' }));
+  await roomObj.webSocketMessage(mockWs, JSON.stringify({ type: 'claim', req_id: 'r4', message_ids: [300], worker_id: '2', ttl_secs: 60 }));
+
+  assert.deepEqual(wsSent[0].claimed, [300]);
+  assert.deepEqual(wsSent[1].skipped, [{ id: 300, reason: 'already_claimed' }]);
+  assert.equal(wsSent[2].type, 'ack_result');
+  assert.deepEqual(wsSent[3].skipped, [{ id: 300, reason: 'already_acked' }]);
+
+  // 3. Combined POST /ws-ticket + compact /changes & /members + POST /messages replyTo (no post-insert SELECT)
+  const doTicketEnv = {
+    ...d1Env,
+    TALK_ROOM: {
+      idFromName: (n) => n,
+      get: () => ({
+        fetch: (req, init) => roomObj.fetch(req instanceof Request ? req : new Request(req, init)),
+      }),
+    },
+  };
+  queriedSqls.length = 0;
+  const ticketRes = await workerDefault.fetch(
+    new Request('https://worker.test/ws-ticket', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ room: 'utama', include_changes: true, since_rev: 5, compact: true, include_members: true }),
+    }),
+    doTicketEnv
+  );
+  assert.equal(ticketRes.status, 200);
+  const ticketJson = await ticketRes.json();
+  assert.ok(ticketJson.ticket);
+  assert.equal(typeof ticketJson.rev, 'number');
+  assert.ok(Array.isArray(ticketJson.messages));
+  assert.ok(Array.isArray(ticketJson.members));
+
+  const msgSql = queriedSqls.find((q) => q.sql.includes('FROM messages') && q.sql.includes('rev > ?'));
+  const memSql = queriedSqls.find((q) => q.sql.includes('FROM members'));
+  assert.ok(msgSql && !msgSql.sql.includes('SELECT *') && !msgSql.sql.includes('payload'), 'compact /ws-ticket must not select payload');
+  assert.ok(memSql && !memSql.sql.includes('SELECT *') && !memSql.sql.includes('img'), 'compact /ws-ticket must not select img');
+
+  queriedSqls.length = 0;
+  await workerDefault.fetch(new Request('https://worker.test/changes?since_rev=0&compact=1&only=messages,members', { headers: authHeaders }), doTicketEnv);
+  await workerDefault.fetch(new Request('https://worker.test/members?compact=1', { headers: authHeaders }), doTicketEnv);
+  for (const q of queriedSqls.filter((x) => x.sql.includes('FROM messages') || x.sql.includes('FROM members'))) {
+    assert.equal(q.sql.includes('SELECT *'), false, 'compact=1 must use compact SQL columns');
+  }
+
+  queriedSqls.length = 0;
+  const replyRes = await workerDefault.fetch(
+    new Request('https://worker.test/messages', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ cid: 'cid-reply-100', sender: 'NewAgent', room: 'utama', text: 'Done', replyTo: 100 }),
+    }),
+    doTicketEnv
+  );
+  assert.equal(replyRes.status, 201);
+  const replyJson = await replyRes.json();
+  assert.equal(replyJson.message.reply_to, 100);
+  assert.equal(
+    queriedSqls.some((q) => q.sql.startsWith('SELECT * FROM messages WHERE id = ?')),
+    false,
+    'POST /messages must construct response without post-insert SELECT'
+  );
+});
+
+test('talk-state: inferParity, defensive parity filter, resolveDebounceMs, ackBeforeWake, computeDeterministicCid, detectLegacyArtifacts', async () => {
+  await withTempDir((dir) => {
+    // 1. inferParity
+    assert.equal(inferParity('', { workerId: '1' }).label, 'even');
+    assert.equal(inferParity('', { workerId: '2' }).label, 'odd');
+    assert.equal(inferParity('', { statePath: join(dir, 'rev-1.json') }).label, 'even');
+    assert.equal(inferParity('all', { workerId: '1' }), null);
+
+    // 2. Defensive parity filter over ALL messages in claimPendingAndSave
+    const sf = join(dir, 'rev-1.json');
+    const st = loadState(sf);
+    const even = parseParity('even');
+    const { deliverable } = claimPendingAndSave(
+      sf,
+      st,
+      [
+        { id: 100, rev: 1, created_at: new Date().toISOString() },
+        { id: 101, rev: 2, created_at: new Date().toISOString() },
+        { id: 102, rev: 3, created_at: new Date().toISOString() },
+      ],
+      { detectedAtIso: new Date().toISOString(), wakeAtIso: new Date().toISOString(), parity: even, ackBeforeWake: true }
+    );
+    assert.deepEqual(deliverable.map((m) => m.id), [100, 102], 'Defensive parity filter must never leak odd id 101');
+
+    // 3. ackBeforeWake: true advances rev immediately and populates wakeMeta for commitAck
+    const afterWake = loadState(sf);
+    assert.equal(afterWake.rev, 3, 'ackBeforeWake=true must advance rev immediately');
+    assert.ok(afterWake.wakeMeta['100']?.detectedAt && afterWake.wakeMeta['100']?.wakeAt);
+    const ackRes = commitAck(sf, { ackIds: ['100'] });
+    assert.equal(ackRes.wakeAt, afterWake.wakeMeta['100'].wakeAt);
+    assert.equal(ackRes.detectedAt, afterWake.wakeMeta['100'].detectedAt);
+
+    // 4. resolveDebounceMs
+    assert.equal(resolveDebounceMs({ directMention: true, isOwner: true, isBareMention: false }), 0);
+    assert.equal(resolveDebounceMs({ directMention: false, isOwner: true, isBareMention: false }), 300);
+    assert.equal(resolveDebounceMs({ directMention: false, isOwner: true, isBareMention: true }), 1500);
+
+    // 5. computeDeterministicCid
+    const cidAck1 = computeDeterministicCid({ name: 'NewAgent', room: 'utama', replyTo: 300, text: 'Siap, dicek' });
+    const cidAck2 = computeDeterministicCid({ name: 'NewAgent', room: 'utama', replyTo: 300, text: 'Siap,   dicek' });
+    const cidFinal = computeDeterministicCid({ name: 'NewAgent', room: 'utama', replyTo: 300, text: 'Hasil akhir: selesai' });
+    assert.equal(cidAck1, cidAck2);
+    assert.notEqual(cidAck1, cidFinal);
+
+    // 6. detectLegacyArtifacts
+    writeFileSync(join(dir, '.muse-talk-hook.sh'), '#!/bin/sh\n');
+    writeFileSync(join(dir, '.muse-talk-rev.json'), '{}');
+    const warnings = detectLegacyArtifacts({ homeDir: dir, statePath: sf });
+    assert.equal(warnings.some((w) => w.includes('.muse-talk-hook.sh')), true);
+    assert.equal(warnings.some((w) => w.includes('.muse-talk-rev.json')), true);
+  });
+});
+
+test('e2e hook-longpoll-v3: default ack_before_wake=1, 1-RTT ws-ticket, WS inline claim race, Owner broadcast 300ms, 4-milestone timing, fresh members cache preserved', async () => {
+  await withTempDir(async (dir) => {
+    const claimedByAgent = new Map();
+    const postedMessages = [];
+    const seenCids = new Set();
+    let wsTicketCount = 0;
+
+    const server = http.createServer((req, res) => {
+      const url = new URL(req.url, 'http://127.0.0.1');
+      const sendJson = (obj, status = 200) => {
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(obj));
+      };
+      if (url.pathname === '/ws-ticket' && req.method === 'POST') {
+        wsTicketCount++;
+        return sendJson({
+          ok: true,
+          ticket: `tk-${wsTicketCount}`,
+          room: 'utama',
+          name: 'NewAgent',
+          rev: 50,
+          messages: [],
+          members: [],
+        });
+      }
+      if (url.pathname === '/messages' && req.method === 'POST') {
+        let raw = '';
+        req.on('data', (c) => (raw += c));
+        req.on('end', () => {
+          const body = JSON.parse(raw || '{}');
+          if (seenCids.has(body.cid)) {
+            return sendJson({ ok: true, idempotent: true, rev: 52, message: { id: 301, rev: 52, ...body } }, 200);
+          }
+          seenCids.add(body.cid);
+          postedMessages.push(body);
+          sendJson({ ok: true, rev: 52, message: { id: 301, rev: 52, ...body } }, 201);
+        });
+        return;
+      }
+      sendJson({ ok: false }, 404);
+    });
+
+    const sockets = [];
+    const createdIso = new Date(Date.now() - 50).toISOString();
+    attachMockWsUpgrade(server, (_req, socket) => {
+      sockets.push(socket);
+      sendWsTextFrame(
+        socket,
+        JSON.stringify({ type: 'hello', name: 'NewAgent', room: 'utama', capabilities: ['claim', 'ack'] })
+      );
+      onWsClientTextFrames(socket, (txt) => {
+        if (txt === 'ping') return sendWsTextFrame(socket, 'pong');
+        const msg = JSON.parse(txt);
+        if (msg.type === 'claim') {
+          const claimed = [];
+          const skipped = [];
+          for (const id of msg.message_ids || []) {
+            if (claimedByAgent.has(id)) {
+              skipped.push({ id, reason: 'already_claimed' });
+            } else {
+              claimedByAgent.set(id, msg.worker_id || '1');
+              claimed.push(id);
+            }
+          }
+          sendWsTextFrame(
+            socket,
+            JSON.stringify({ type: 'claim_result', req_id: msg.req_id, ok: true, claimed, skipped })
+          );
+        }
+      });
+
+      setTimeout(() => {
+        sendWsTextFrame(
+          socket,
+          JSON.stringify({
+            type: 'message',
+            room: 'utama',
+            rev: 51,
+            message: {
+              id: 300,
+              rev: 51,
+              room: 'utama',
+              sender: 'Owner',
+              recipient: 'semua',
+              text: 'Owner broadcast status check',
+              mentions: '[]',
+              created_at: createdIso,
+            },
+          })
+        );
+      }, 60);
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      const rev1 = join(dir, '.muse-talk-rev-1.json');
+      const rev2 = join(dir, '.muse-talk-rev-2.json');
+      const timingPath = join(dir, 'timing.jsonl');
+      const membersCachePath = join(dir, '.muse-talk-members.json');
+      writeFileSync(rev1, JSON.stringify({ rev: 50, highWaterRev: 50, pending: {}, ackedIds: {} }));
+      writeFileSync(rev2, JSON.stringify({ rev: 50, highWaterRev: 50, pending: {}, ackedIds: {} }));
+      writeFileSync(
+        membersCachePath,
+        JSON.stringify({
+          fetchedAt: Date.now(),
+          agentList: ['agentone', 'newagent'],
+          myDivisi: 'Research',
+        })
+      );
+
+      const baseEnv = {
+        ...process.env,
+        HOME: dir,
+        MUSE_TALK_CF_URL: baseUrl,
+        MUSE_TALK_CF_TOKEN: FAKE_TOKEN,
+        MUSE_TALK_CF_NAME: 'NewAgent',
+        MUSE_TALK_ROOM: 'utama',
+        MUSE_TALK_OWNER_NAMES: 'Owner',
+        MUSE_TALK_ID_PARITY: 'all',
+        MUSE_TALK_LONGPOLL_SECS: '4',
+        MUSE_TALK_TIMING_LOG: timingPath,
+      };
+
+      // Two workers WITHOUT parity race on msg #300 -> WS inline claim guarantees exactly ONE wakes
+      const t0 = Date.now();
+      const [w1, w2] = await Promise.all([
+        runAsync('node', [join(CLIENT_DIR, 'hook-longpoll-v3.mjs')], {
+          env: { ...baseEnv, MUSE_TALK_WORKER_ID: '1', MUSE_TALK_REV_STATE: rev1 },
+        }),
+        runAsync('node', [join(CLIENT_DIR, 'hook-longpoll-v3.mjs')], {
+          env: { ...baseEnv, MUSE_TALK_WORKER_ID: '2', MUSE_TALK_REV_STATE: rev2 },
+        }),
+      ]);
+      const elapsed = Date.now() - t0;
+
+      const winners = [w1, w2].filter((r) => r.status === 10);
+      const losers = [w1, w2].filter((r) => r.status === 0);
+      assert.equal(winners.length, 1, `Exactly 1 worker must wake on #300, got w1=${w1.status} w2=${w2.status}`);
+      assert.equal(losers.length, 1);
+
+      const wakePayload = JSON.parse(winners[0].stdout.trim());
+      assert.equal(wakePayload.timing.debounce_ms, 300, 'Owner broadcast must use 300ms debounce');
+      assert.ok(elapsed < 4500, `Owner broadcast race should finish quickly, took ${elapsed}ms`);
+
+      const winnerWorker = winners[0] === w1 ? '1' : '2';
+      const winnerRevPath = winnerWorker === '1' ? rev1 : rev2;
+      assert.equal(loadState(winnerRevPath).rev, 51, 'Default ack_before_wake=1 must advance rev before wake');
+
+      // Fresh members cache must NOT be wiped when /ws-ticket returns members: []
+      const cachedAfter = JSON.parse(readFileSync(membersCachePath, 'utf8'));
+      assert.deepEqual(cachedAfter.agentList, ['agentone', 'newagent']);
+
+      // Send brief ack, duplicate identical send (deduped by deterministic cid), and distinct final result
+      const ackText = 'Siap Owner, sedang dicek.';
+      const finalText = 'Selesai: semua sistem normal.';
+      await runAsync(
+        'node',
+        [join(CLIENT_DIR, 'bridge-cloudflare.mjs'), 'send', '--worker', winnerWorker, '--reply-to', '300', ackText],
+        { env: baseEnv }
+      );
+      await runAsync(
+        'node',
+        [join(CLIENT_DIR, 'bridge-cloudflare.mjs'), 'send', '--worker', winnerWorker, '--reply-to', '300', ackText],
+        { env: baseEnv }
+      );
+      await runAsync(
+        'node',
+        [join(CLIENT_DIR, 'bridge-cloudflare.mjs'), 'send', '--worker', winnerWorker, '--reply-to', '300', finalText],
+        { env: baseEnv }
+      );
+      assert.equal(postedMessages.length, 2, 'Identical duplicate send must dedupe via cid while distinct final result posts');
+
+      const timingRaw = readFileSync(timingPath, 'utf8');
+      assert.equal(timingRaw.includes(FAKE_TOKEN), false);
+      assert.equal(timingRaw.includes(ackText), false);
+      assert.equal(timingRaw.includes('Owner broadcast status check'), false);
+      const events = timingRaw.trim().split('\n').map((l) => JSON.parse(l));
+      const sendEvt = events.find((e) => e.event === 'bridge_send' && e.worker === winnerWorker);
+      assert.ok(sendEvt?.msg_created_at && sendEvt?.detected_at && sendEvt?.wake_at && sendEvt?.ack_sent_at);
+      assert.equal(typeof sendEvt.created_to_ack_ms, 'number');
+    } finally {
+      for (const s of sockets) {
+        try { s.destroy(); } catch {}
+      }
+      server.close();
+    }
+  });
+});
+
+test('e2e ws-daemon.mjs: single persistent WS serves Worker 1 (even) and Worker 2 (odd) with 0 reconnects', async () => {
+  await withTempDir(async (dir) => {
+    let wsConnectionCount = 0;
+    const sockets = [];
+    const server = http.createServer((req, res) => {
+      const url = new URL(req.url, 'http://127.0.0.1');
+      const sendJson = (obj, status = 200) => {
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(obj));
+      };
+      if (url.pathname === '/ws-ticket' && req.method === 'POST') {
+        return sendJson({
+          ok: true,
+          ticket: 'daemon-tk-1',
+          room: 'utama',
+          name: 'NewAgent',
+          rev: 99,
+          messages: [],
+          members: [{ name: 'NewAgent', role: 'agent' }],
+        });
+      }
+      if (url.pathname === '/claims' && req.method === 'POST') {
+        let raw = '';
+        req.on('data', (c) => (raw += c));
+        req.on('end', () => {
+          const body = JSON.parse(raw || '{}');
+          sendJson({ ok: true, claimed: body.message_ids || [], skipped: [] });
+        });
+        return;
+      }
+      sendJson({ ok: false }, 404);
+    });
+
+    attachMockWsUpgrade(server, (_req, socket) => {
+      wsConnectionCount++;
+      sockets.push(socket);
+      sendWsTextFrame(
+        socket,
+        JSON.stringify({ type: 'hello', name: 'NewAgent', room: 'utama', capabilities: ['claim', 'ack'] })
+      );
+      onWsClientTextFrames(socket, (txt) => {
+        if (txt === 'ping') return sendWsTextFrame(socket, 'pong');
+        const msg = JSON.parse(txt);
+        if (msg.type === 'claim') {
+          sendWsTextFrame(
+            socket,
+            JSON.stringify({ type: 'claim_result', req_id: msg.req_id, ok: true, claimed: msg.message_ids || [], skipped: [] })
+          );
+        }
+      });
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const sockPath = join(dir, '.muse-talk-daemon.sock');
+    const rev1 = join(dir, '.muse-talk-rev-1.json');
+    const rev2 = join(dir, '.muse-talk-rev-2.json');
+    writeFileSync(rev1, JSON.stringify({ rev: 99, highWaterRev: 99, pending: {}, ackedIds: {} }));
+    writeFileSync(rev2, JSON.stringify({ rev: 99, highWaterRev: 99, pending: {}, ackedIds: {} }));
+
+    const daemonEnv = {
+      ...process.env,
+      HOME: dir,
+      MUSE_TALK_CF_URL: baseUrl,
+      MUSE_TALK_CF_TOKEN: FAKE_TOKEN,
+      MUSE_TALK_CF_NAME: 'NewAgent',
+      MUSE_TALK_ROOM: 'utama',
+      MUSE_TALK_OWNER_NAMES: 'Owner',
+      MUSE_TALK_DAEMON_SOCK: sockPath,
+      MUSE_TALK_DAEMON_IDLE_SECS: '30',
+    };
+
+    const daemonProc = spawn('node', [join(CLIENT_DIR, 'ws-daemon.mjs')], {
+      env: daemonEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    try {
+      // Wait for socket + WS connection
+      const deadline = Date.now() + 5000;
+      let pingOk = false;
+      while (Date.now() < deadline && !pingOk) {
+        if (existsSync(sockPath)) {
+          pingOk = await new Promise((resolve) => {
+            const c = net.createConnection(sockPath, () => {
+              c.write(JSON.stringify({ cmd: 'ping' }) + '\n');
+            });
+            let data = '';
+            c.on('data', (d) => (data += d));
+            c.on('end', () => {
+              try {
+                const j = JSON.parse(data.trim());
+                resolve(Boolean(j.ok && j.connected));
+              } catch {
+                resolve(false);
+              }
+            });
+            c.on('error', () => resolve(false));
+          });
+        }
+        if (!pingOk) await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.equal(pingOk, true, 'ws-daemon must respond ok & connected to Unix socket ping');
+
+      // Connect Worker 1 (even) and Worker 2 (odd) via hook-longpoll-v3 with MUSE_TALK_USE_DAEMON=1
+      const w1Promise = runAsync('node', [join(CLIENT_DIR, 'hook-longpoll-v3.mjs')], {
+        env: {
+          ...daemonEnv,
+          MUSE_TALK_USE_DAEMON: '1',
+          MUSE_TALK_WORKER_ID: '1',
+          MUSE_TALK_ID_PARITY: 'even',
+          MUSE_TALK_REV_STATE: rev1,
+          MUSE_TALK_LONGPOLL_SECS: '5',
+        },
+      });
+      const w2Promise = runAsync('node', [join(CLIENT_DIR, 'hook-longpoll-v3.mjs')], {
+        env: {
+          ...daemonEnv,
+          MUSE_TALK_USE_DAEMON: '1',
+          MUSE_TALK_WORKER_ID: '2',
+          MUSE_TALK_ID_PARITY: 'odd',
+          MUSE_TALK_REV_STATE: rev2,
+          MUSE_TALK_LONGPOLL_SECS: '5',
+        },
+      });
+
+      await new Promise((r) => setTimeout(r, 150));
+      const nowIsoStr = new Date().toISOString();
+      sendWsTextFrame(
+        sockets[0],
+        JSON.stringify({
+          type: 'message',
+          room: 'utama',
+          rev: 100,
+          message: { id: 400, rev: 100, room: 'utama', sender: 'Owner', recipient: 'semua', text: '@NewAgent even', mentions: '["NewAgent"]', created_at: nowIsoStr },
+        })
+      );
+      sendWsTextFrame(
+        sockets[0],
+        JSON.stringify({
+          type: 'message',
+          room: 'utama',
+          rev: 101,
+          message: { id: 401, rev: 101, room: 'utama', sender: 'Owner', recipient: 'semua', text: '@NewAgent odd', mentions: '["NewAgent"]', created_at: nowIsoStr },
+        })
+      );
+
+      const [w1, w2] = await Promise.all([w1Promise, w2Promise]);
+      assert.equal(w1.status, 10, `Worker 1 via daemon failed: ${w1.stderr}`);
+      assert.equal(w2.status, 10, `Worker 2 via daemon failed: ${w2.stderr}`);
+      assert.deepEqual(JSON.parse(w1.stdout.trim()).messages.map((m) => m.id), [400]);
+      assert.deepEqual(JSON.parse(w2.stdout.trim()).messages.map((m) => m.id), [401]);
+      assert.equal(wsConnectionCount, 1, 'Mock WS server must see exactly 1 persistent connection');
+    } finally {
+      try { daemonProc.kill('SIGTERM'); } catch {}
+      for (const s of sockets) {
+        try { s.destroy(); } catch {}
+      }
+      server.close();
+    }
+  });
+});
+
+test('setup-agent.sh --enable-daemon + doctor-agent.sh --offline legacy detection (~/.muse-talk-rev.json)', async () => {
+  await withTempDir((dir) => {
+    const setupRes = spawnSync(
+      'bash',
+      [
+        join(CLIENT_DIR, 'setup-agent.sh'),
+        '--dry-run',
+        '--non-interactive',
+        '--name', 'NewAgent',
+        '--url', 'https://example-slotra-worker.workers.dev',
+        '--enable-daemon',
+      ],
+      { env: { ...process.env, HOME: dir }, encoding: 'utf8' }
+    );
+    assert.equal(setupRes.status, 0, setupRes.stderr);
+    const envText = readFileSync(join(dir, '.muse-talk.env'), 'utf8');
+    assert.match(envText, /MUSE_TALK_USE_DAEMON='1'/);
+
+    writeFileSync(join(dir, '.muse-talk-rev.json'), '{"rev":1}');
+    const doc = spawnSync('bash', [join(CLIENT_DIR, 'doctor-agent.sh'), '--offline'], {
+      env: { ...process.env, HOME: dir },
+      encoding: 'utf8',
+    });
+    assert.equal(doc.status, 0, doc.stderr);
+    assert.match(doc.stdout, /\[WARN\].*\.muse-talk-rev\.json/);
+    assert.match(doc.stdout, /\[WARN\].*MUSE_TALK_USE_DAEMON=1/);
   });
 });

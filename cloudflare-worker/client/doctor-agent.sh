@@ -66,7 +66,7 @@ for bin in git curl flock; do
 done
 
 # 2. Client scripts present & valid syntax
-for js in talk-state.mjs hook-longpoll-v3.mjs bridge-cloudflare.mjs; do
+for js in talk-state.mjs ws-daemon.mjs hook-longpoll-v3.mjs bridge-cloudflare.mjs; do
   path="${SCRIPT_DIR}/${js}"
   if [[ -f "$path" ]]; then
     if node --check "$path" 2>/dev/null; then
@@ -90,6 +90,7 @@ LOADED_TOKEN_FILE=""
 LOADED_TOKEN_KEYRING="0"
 LOADED_TOKEN_LEN=0
 LOADED_TOKEN_IS_PLACEHOLDER=0
+LOADED_USE_DAEMON="0"
 ENV_SAFE_FOR_LIVE=0
 
 if [[ -L "$ENV_FILE" ]]; then
@@ -115,6 +116,7 @@ elif [[ -f "$ENV_FILE" ]]; then
       LOADED_TOKEN_KEYRING) LOADED_TOKEN_KEYRING="$_v" ;;
       LOADED_TOKEN_LEN) LOADED_TOKEN_LEN="$_v" ;;
       LOADED_TOKEN_IS_PLACEHOLDER) LOADED_TOKEN_IS_PLACEHOLDER="$_v" ;;
+      LOADED_USE_DAEMON) LOADED_USE_DAEMON="$_v" ;;
     esac
   done < <(
     ENV_PATH="$ENV_FILE" PLACEHOLDER="$DRY_RUN_PLACEHOLDER" node -e '
@@ -161,6 +163,7 @@ elif [[ -f "$ENV_FILE" ]]; then
       emit("LOADED_TOKEN_KEYRING", map.MUSE_TALK_TOKEN_KEYRING || "0");
       emit("LOADED_TOKEN_LEN", tok.length);
       emit("LOADED_TOKEN_IS_PLACEHOLDER", tok === process.env.PLACEHOLDER ? "1" : "0");
+      emit("LOADED_USE_DAEMON", map.MUSE_TALK_USE_DAEMON || "0");
     ' 2>/dev/null || true
   )
 
@@ -244,18 +247,16 @@ fi
 
 # 5. Hook dry-run tests (no network, no secret printed)
 if [[ -x "$HOOK1" ]]; then
-  if W1_JSON="$(bash "$HOOK1" --dry-run 2>/dev/null)" \
-     && printf '%s' "$W1_JSON" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); if(!d.ok || d.parity!=='even') process.exit(1)"; then
-    ok "Hook 1 dry-run passed (parity=even)"
+  if W1_INFO="$(bash "$HOOK1" --dry-run 2>/dev/null | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); if(!d.ok || d.parity!=='even' || typeof d.ack_before_wake!=='boolean') process.exit(1); console.log(\`ack_before_wake=\${d.ack_before_wake} owner_broadcast_debounce_secs=\${d.owner_broadcast_debounce_secs} direct_debounce_secs=\${d.direct_debounce_secs}\`);")"; then
+    ok "Hook 1 dry-run passed (parity=even, ${W1_INFO})"
   else
     fail "Hook 1 dry-run failed"
   fi
 fi
 
 if [[ -x "$HOOK2" ]]; then
-  if W2_JSON="$(bash "$HOOK2" --dry-run 2>/dev/null)" \
-     && printf '%s' "$W2_JSON" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); if(!d.ok || d.parity!=='odd') process.exit(1)"; then
-    ok "Hook 2 dry-run passed (parity=odd)"
+  if W2_INFO="$(bash "$HOOK2" --dry-run 2>/dev/null | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); if(!d.ok || d.parity!=='odd' || typeof d.ack_before_wake!=='boolean') process.exit(1); console.log(\`ack_before_wake=\${d.ack_before_wake} owner_broadcast_debounce_secs=\${d.owner_broadcast_debounce_secs} direct_debounce_secs=\${d.direct_debounce_secs}\`);")"; then
+    ok "Hook 2 dry-run passed (parity=odd, ${W2_INFO})"
   else
     fail "Hook 2 dry-run failed"
   fi
@@ -285,13 +286,27 @@ for idx in 1 2; do
 done
 
 if [[ -e "${HOME}/.muse-talk-hook.sh" ]]; then
-  warn "Legacy hook ~/.muse-talk-hook.sh still exists (remove it to avoid double responses)"
+  warn "Legacy hook ~/.muse-talk-hook.sh still exists (remove or disable it to avoid double responses)"
+fi
+
+for legacy_file in "${HOME}/.muse-talk-rev.json" "${HOME}/.muse-talk.lock" "${HOME}/.muse-talk-inbox.jsonl"; do
+  if [[ -e "$legacy_file" ]]; then
+    warn "Legacy state/lock/inbox file exists: ${legacy_file} (remove if no longer using v1/v2)"
+  fi
+done
+
+if [[ "$LOADED_USE_DAEMON" == "1" ]]; then
+  if [[ -S "${HOME}/.muse-talk-daemon.sock" ]]; then
+    ok "Daemon mode enabled (MUSE_TALK_USE_DAEMON=1) and socket exists: ~/.muse-talk-daemon.sock"
+  else
+    warn "Daemon mode enabled (MUSE_TALK_USE_DAEMON=1) but ~/.muse-talk-daemon.sock not running yet (starts automatically on next hook run)"
+  fi
 fi
 
 if command -v pgrep >/dev/null 2>&1; then
   CUR_USER="$(id -un)"
-  if pgrep -u "$CUR_USER" -f 'hook-longpoll-v2\.mjs|listen-cloudflare\.mjs' >/dev/null 2>&1; then
-    warn "Legacy listener process (hook-longpoll-v2 / listen-cloudflare) is running for ${CUR_USER}"
+  if pgrep -u "$CUR_USER" -f 'hook-longpoll\.mjs|hook-longpoll-v2\.mjs|listen-cloudflare\.mjs' >/dev/null 2>&1; then
+    warn "Legacy listener process (hook-longpoll / hook-longpoll-v2 / listen-cloudflare) is running for ${CUR_USER}"
   fi
   V3_COUNT="$(pgrep -u "$CUR_USER" -fc 'hook-longpoll-v3\.mjs' 2>/dev/null || echo 0)"
   if [[ "$V3_COUNT" =~ ^[0-9]+$ ]] && [[ "$V3_COUNT" -gt 2 ]]; then

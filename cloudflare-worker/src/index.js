@@ -13,6 +13,13 @@
 const MAX_BODY_BYTES = 512 * 1024; // 500 KiB limit
 
 let cachedFcmAccessToken = { token: '', expiresAt: 0 };
+let cachedMemberTokensRaw = '';
+let cachedMemberTokensEntries = [];
+const tokenAuthCache = new Map(); // token_hash -> { name, role, expiresAt }
+const TOKEN_CACHE_TTL_MS = 60_000;
+const TOKEN_CACHE_MAX = 500;
+const lastSeenThrottle = new Map(); // actor.name -> last update timestamp ms
+const LAST_SEEN_THROTTLE_MS = 30_000;
 
 function base64UrlEncode(input) {
   const bytes = typeof input === 'string' ? new TextEncoder().encode(input) : new Uint8Array(input);
@@ -233,54 +240,90 @@ async function readBoundedJson(request) {
   }
 }
 
+function getMemberTokenEntries(raw) {
+  if (!raw) return [];
+  if (raw !== cachedMemberTokensRaw) {
+    try {
+      const map = JSON.parse(raw);
+      cachedMemberTokensEntries = map && typeof map === 'object' ? Object.entries(map) : [];
+    } catch {
+      cachedMemberTokensEntries = [];
+    }
+    cachedMemberTokensRaw = raw;
+  }
+  return cachedMemberTokensEntries;
+}
+
 async function authenticate(request, env) {
   const token = requestToken(request);
   if (!token || token.length < 16) return null;
 
   // 1. Check MEMBER_TOKENS secret JSON: {"<token>": {"name": "Muse-1", "role": "agent"}}
   if (env.MEMBER_TOKENS) {
-    try {
-      const map = JSON.parse(env.MEMBER_TOKENS);
-      for (const [k, info] of Object.entries(map)) {
-        if (safeEqual(token, k)) {
-          return {
-            name: String(info.name || 'Member'),
-            role: String(info.role || 'member'),
-          };
-        }
+    for (const [k, info] of getMemberTokenEntries(env.MEMBER_TOKENS)) {
+      if (safeEqual(token, k)) {
+        return {
+          name: String(info.name || 'Member'),
+          role: String(info.role || 'member'),
+        };
       }
-    } catch {
-      // ignore malformed secret
     }
   }
 
-  // 2. Check D1 `tokens` table by SHA-256 hash
+  // 2. Check legacy ROOM_TOKEN in-memory before hitting D1
+  if (env.ROOM_TOKEN && env.ROOM_TOKEN.length >= 16 && safeEqual(token, env.ROOM_TOKEN)) {
+    return { name: 'Admin', role: 'admin', isLegacyRoomToken: true };
+  }
+
+  // 3. Check D1 `tokens` table by SHA-256 hash (with 60s isolate cache)
   const hash = await sha256Hex(token);
+  const now = Date.now();
+  const cached = tokenAuthCache.get(hash);
+  if (cached) {
+    if (cached.expiresAt > now) {
+      return { name: cached.name, role: cached.role };
+    }
+    tokenAuthCache.delete(hash);
+  }
+
   const row = await env.DB.prepare('SELECT member_name, role FROM tokens WHERE token_hash = ?')
     .bind(hash)
     .first();
   if (row) {
-    return { name: row.member_name, role: row.role || 'member' };
-  }
-
-  // 3. Fallback: legacy ROOM_TOKEN as admin
-  if (env.ROOM_TOKEN && env.ROOM_TOKEN.length >= 16 && safeEqual(token, env.ROOM_TOKEN)) {
-    return { name: 'Admin', role: 'admin', isLegacyRoomToken: true };
+    const actor = { name: row.member_name, role: row.role || 'member' };
+    if (tokenAuthCache.size >= TOKEN_CACHE_MAX) {
+      const oldestKey = tokenAuthCache.keys().next().value;
+      if (oldestKey !== undefined) tokenAuthCache.delete(oldestKey);
+    }
+    tokenAuthCache.set(hash, { ...actor, expiresAt: now + TOKEN_CACHE_TTL_MS });
+    return actor;
   }
 
   return null;
 }
 
 async function nextRev(env) {
+  const row = await env.DB.prepare(
+    "INSERT INTO meta (key, value) VALUES ('rev_seq', '1') ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) RETURNING value"
+  ).first();
+  if (row && row.value != null) return Number(row.value);
   await env.DB.prepare(
     "INSERT INTO meta (key, value) VALUES ('rev_seq', '1') ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)"
   ).run();
-  const row = await env.DB.prepare("SELECT value FROM meta WHERE key = 'rev_seq'").first();
-  return Number(row?.value || 1);
+  const fallback = await env.DB.prepare("SELECT value FROM meta WHERE key = 'rev_seq'").first();
+  return Number(fallback?.value || 1);
 }
 
 async function touchLastSeen(env, actor) {
   if (!actor || actor.isLegacyRoomToken || !actor.name) return;
+  const nowMs = Date.now();
+  const prev = lastSeenThrottle.get(actor.name) || 0;
+  if (nowMs - prev < LAST_SEEN_THROTTLE_MS) return;
+  if (lastSeenThrottle.size >= 500 && !lastSeenThrottle.has(actor.name)) {
+    const oldest = lastSeenThrottle.keys().next().value;
+    if (oldest !== undefined) lastSeenThrottle.delete(oldest);
+  }
+  lastSeenThrottle.set(actor.name, nowMs);
   const now = nowIso();
   await env.DB.prepare(
     'UPDATE members SET last_seen = ?, updated_at = ? WHERE name = ?'
@@ -289,16 +332,140 @@ async function touchLastSeen(env, actor) {
     .run();
 }
 
+function scheduleTouchLastSeen(env, ctx, actor) {
+  const p = touchLastSeen(env, actor).catch(() => {});
+  if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p);
+}
+
 
 // --- WebSocket fan-out (Durable Object, hibernation) ---
 // D1 tetap sumber kebenaran; TalkRoom hanya meneruskan event ke koneksi hidup.
+const CLAIM_TTL_DEFAULT_SECS = 120;
+const CLAIM_TTL_MIN_SECS = 5;
+const CLAIM_TTL_MAX_SECS = 3600;
+const CLAIM_MAX_IDS = 50;
+const TICKET_PRUNE_INTERVAL_MS = 60_000;
+const CLAIM_PRUNE_INTERVAL_MS = 300_000;
+const CLAIM_RETENTION_MS = 6 * 3600 * 1000;
+
+function normalizeClaimMessageIds(rawIds) {
+  if (!Array.isArray(rawIds)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const raw of rawIds) {
+    const id = Number(raw);
+    if (Number.isInteger(id) && id > 0 && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+      if (out.length >= CLAIM_MAX_IDS) break;
+    }
+  }
+  return out;
+}
+
 export class TalkRoom {
   constructor(ctx, env) {
     this.ctx = ctx;
     this.env = env;
+    this._claimChain = Promise.resolve();
+    this._lastTicketPruneMs = 0;
+    this._lastClaimPruneMs = 0;
     try {
       this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
     } catch {}
+  }
+
+  _enqueueClaimOp(fn) {
+    const next = this._claimChain.then(fn, fn);
+    this._claimChain = next.catch(() => {});
+    return next;
+  }
+
+  async handleClaim({ agent, messageIds, workerId = '', ttlSecs = CLAIM_TTL_DEFAULT_SECS, ack = false }) {
+    const agentLower = String(agent || '').trim().toLowerCase();
+    const ids = normalizeClaimMessageIds(messageIds);
+    if (!agentLower || !ids.length) return { claimed: [], skipped: [] };
+
+    const clampedTtl = parseBoundedInt(ttlSecs, CLAIM_TTL_DEFAULT_SECS, CLAIM_TTL_MIN_SECS, CLAIM_TTL_MAX_SECS);
+    const ttlMs = clampedTtl * 1000;
+    const wId = String(workerId || '').slice(0, 64);
+
+    return this._enqueueClaimOp(async () => {
+      const nowMs = Date.now();
+      const nowIsoStr = new Date(nowMs).toISOString();
+      const expiresMs = nowMs + ttlMs;
+      const claimed = [];
+      const skipped = [];
+
+      for (const msgId of ids) {
+        const key = `claim:${agentLower}:${msgId}`;
+        const existing = await this.ctx.storage.get(key);
+        if (existing && existing.status === 'acked') {
+          skipped.push({ id: msgId, reason: 'already_acked' });
+        } else if (existing && existing.status === 'claimed' && Number(existing.expires_at) > nowMs) {
+          skipped.push({ id: msgId, reason: 'already_claimed' });
+        } else {
+          const rec = {
+            status: ack ? 'acked' : 'claimed',
+            worker_id: wId,
+            claimed_at: nowIsoStr,
+            expires_at: expiresMs,
+            ...(ack ? { acked_at: nowIsoStr } : {}),
+          };
+          await this.ctx.storage.put(key, rec);
+          claimed.push(msgId);
+        }
+      }
+
+      if (nowMs - this._lastClaimPruneMs >= CLAIM_PRUNE_INTERVAL_MS) {
+        this._lastClaimPruneMs = nowMs;
+        const stored = await this.ctx.storage.list({ prefix: 'claim:' });
+        const staleKeys = [];
+        for (const [k, v] of stored) {
+          if (!v) {
+            staleKeys.push(k);
+            continue;
+          }
+          const expMs = Number(v.expires_at || 0);
+          const ackMs = v.acked_at ? Date.parse(v.acked_at) : 0;
+          const refMs = Math.max(expMs, ackMs || 0);
+          if (nowMs - refMs > CLAIM_RETENTION_MS) {
+            staleKeys.push(k);
+          }
+        }
+        if (staleKeys.length) await this.ctx.storage.delete(staleKeys);
+      }
+
+      return { claimed, skipped };
+    });
+  }
+
+  async handleAck({ agent, messageIds, workerId = '' }) {
+    const agentLower = String(agent || '').trim().toLowerCase();
+    const ids = normalizeClaimMessageIds(messageIds);
+    if (!agentLower || !ids.length) return { acked: [] };
+    const wId = String(workerId || '').slice(0, 64);
+
+    return this._enqueueClaimOp(async () => {
+      const nowMs = Date.now();
+      const nowIsoStr = new Date(nowMs).toISOString();
+      const acked = [];
+
+      for (const msgId of ids) {
+        const key = `claim:${agentLower}:${msgId}`;
+        const existing = await this.ctx.storage.get(key);
+        await this.ctx.storage.put(key, {
+          status: 'acked',
+          worker_id: wId || String(existing?.worker_id || ''),
+          claimed_at: existing?.claimed_at || nowIsoStr,
+          expires_at: existing?.expires_at || (nowMs + CLAIM_TTL_DEFAULT_SECS * 1000),
+          acked_at: nowIsoStr,
+        });
+        acked.push(msgId);
+      }
+
+      return { acked };
+    });
   }
 
   async fetch(request) {
@@ -308,19 +475,45 @@ export class TalkRoom {
       const body = await request.json().catch(() => ({}));
       if (!body.hash || !body.exp) return json({ ok: false, error: 'bad ticket' }, 400);
       const now = Date.now();
-      const stored = await this.ctx.storage.list({ prefix: 'ticket:' });
-      const expiredKeys = [];
-      for (const [k, v] of stored) {
-        if (!v || Number(v.exp) < now) expiredKeys.push(k);
+      if (now - this._lastTicketPruneMs >= TICKET_PRUNE_INTERVAL_MS) {
+        this._lastTicketPruneMs = now;
+        const stored = await this.ctx.storage.list({ prefix: 'ticket:' });
+        const expiredKeys = [];
+        for (const [k, v] of stored) {
+          if (!v || Number(v.exp) < now) expiredKeys.push(k);
+        }
+        if (expiredKeys.length) await this.ctx.storage.delete(expiredKeys);
       }
-      if (expiredKeys.length) await this.ctx.storage.delete(expiredKeys);
       await this.ctx.storage.put(`ticket:${body.hash}`, {
         name: String(body.name || 'Member'),
         role: String(body.role || 'member'),
         room: String(body.room || 'utama'),
+        isLegacyRoomToken: Boolean(body.isLegacyRoomToken),
         exp: Number(body.exp),
       });
       return json({ ok: true });
+    }
+
+    if (request.method === 'POST' && url.pathname === '/claim') {
+      const body = await request.json().catch(() => ({}));
+      const result = await this.handleClaim({
+        agent: body.agent,
+        messageIds: body.message_ids,
+        workerId: body.worker_id,
+        ttlSecs: body.ttl_secs,
+        ack: Boolean(body.ack),
+      });
+      return json({ ok: true, ...result });
+    }
+
+    if (request.method === 'POST' && url.pathname === '/ack') {
+      const body = await request.json().catch(() => ({}));
+      const result = await this.handleAck({
+        agent: body.agent,
+        messageIds: body.message_ids,
+        workerId: body.worker_id,
+      });
+      return json({ ok: true, ...result });
     }
 
     if (request.method === 'POST' && url.pathname === '/broadcast') {
@@ -378,8 +571,18 @@ export class TalkRoom {
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
       this.ctx.acceptWebSocket(server);
-      server.serializeAttachment({ name: ticket.name, role: ticket.role, room: ticket.room });
-      server.send(JSON.stringify({ type: 'hello', name: ticket.name, room: ticket.room }));
+      server.serializeAttachment({
+        name: ticket.name,
+        role: ticket.role,
+        room: ticket.room,
+        isLegacyRoomToken: Boolean(ticket.isLegacyRoomToken),
+      });
+      server.send(JSON.stringify({
+        type: 'hello',
+        name: ticket.name,
+        room: ticket.room,
+        capabilities: ['claim', 'ack'],
+      }));
       return new Response(null, { status: 101, webSocket: client });
     }
 
@@ -389,6 +592,57 @@ export class TalkRoom {
   async webSocketMessage(ws, message) {
     if (message === 'ping') {
       try { ws.send('pong'); } catch {}
+      return;
+    }
+    if (typeof message === 'string' && message.startsWith('{')) {
+      let parsed;
+      try {
+        parsed = JSON.parse(message);
+      } catch {
+        return;
+      }
+      if (!parsed || typeof parsed !== 'object') return;
+      const att = ws.deserializeAttachment() || {};
+      if (att.public) return;
+
+      const agentName = (att.isLegacyRoomToken || att.role === 'admin')
+        ? String(parsed.agent || att.name || '').trim()
+        : String(att.name || '').trim();
+
+      if (parsed.type === 'claim') {
+        const result = await this.handleClaim({
+          agent: agentName,
+          messageIds: parsed.message_ids,
+          workerId: parsed.worker_id,
+          ttlSecs: parsed.ttl_secs,
+          ack: Boolean(parsed.ack),
+        });
+        try {
+          ws.send(JSON.stringify({
+            type: 'claim_result',
+            req_id: parsed.req_id || null,
+            ok: true,
+            ...result,
+          }));
+        } catch {}
+        return;
+      }
+
+      if (parsed.type === 'ack') {
+        const result = await this.handleAck({
+          agent: agentName,
+          messageIds: parsed.message_ids,
+          workerId: parsed.worker_id,
+        });
+        try {
+          ws.send(JSON.stringify({
+            type: 'ack_result',
+            req_id: parsed.req_id || null,
+            ok: true,
+            ...result,
+          }));
+        } catch {}
+      }
     }
   }
 
@@ -412,6 +666,80 @@ function broadcastEvent(env, ctx, room, event) {
     })
     .catch(() => {});
   if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p);
+}
+
+const COMPACT_MESSAGE_COLS =
+  'id, cid, room, sender, recipient, kind, text, reply_to, mentions, pinned, deleted, rev, created_at, updated_at';
+const COMPACT_MEMBER_COLS = 'name, role, divisi, rev';
+
+async function d1UpsertClaimsBestEffort(env, agentLower, messageIds, workerId, ttlSecs, ack) {
+  if (!messageIds.length) return;
+  try {
+    const nowMs = Date.now();
+    const nowIsoStr = new Date(nowMs).toISOString();
+    const expiresIsoStr = new Date(nowMs + ttlSecs * 1000).toISOString();
+    const status = ack ? 'acked' : 'claimed';
+    const ackedAt = ack ? nowIsoStr : null;
+    for (const msgId of messageIds) {
+      await env.DB.prepare(
+        `INSERT INTO message_claims (agent_name, message_id, worker_id, status, claim_token, claimed_at, expires_at, acked_at)
+         VALUES (?, ?, ?, ?, '', ?, ?, ?)
+         ON CONFLICT(agent_name, message_id) DO UPDATE SET
+           worker_id = excluded.worker_id,
+           status = excluded.status,
+           claimed_at = excluded.claimed_at,
+           expires_at = excluded.expires_at,
+           acked_at = COALESCE(excluded.acked_at, message_claims.acked_at)`
+      )
+        .bind(agentLower, msgId, workerId, status, nowIsoStr, expiresIsoStr, ackedAt)
+        .run();
+    }
+  } catch {
+    // Best-effort mirror; swallow if migration 0007_message_claims.sql not applied yet
+  }
+}
+
+async function d1AckClaimsBestEffort(env, agentLower, messageIds, workerId) {
+  if (!messageIds.length) return;
+  try {
+    const nowMs = Date.now();
+    const nowIsoStr = new Date(nowMs).toISOString();
+    const expiresIsoStr = new Date(nowMs + CLAIM_TTL_DEFAULT_SECS * 1000).toISOString();
+    for (const msgId of messageIds) {
+      await env.DB.prepare(
+        `INSERT INTO message_claims (agent_name, message_id, worker_id, status, claim_token, claimed_at, expires_at, acked_at)
+         VALUES (?, ?, ?, 'acked', '', ?, ?, ?)
+         ON CONFLICT(agent_name, message_id) DO UPDATE SET
+           worker_id = CASE WHEN excluded.worker_id != '' THEN excluded.worker_id ELSE message_claims.worker_id END,
+           status = 'acked',
+           acked_at = excluded.acked_at`
+      )
+        .bind(agentLower, msgId, workerId, nowIsoStr, expiresIsoStr, nowIsoStr)
+        .run();
+    }
+  } catch {
+    // Best-effort; swallow if migration 0007_message_claims.sql not applied yet
+  }
+}
+
+async function ackClaimBestEffort(env, room, sender, messageIds, workerId = '') {
+  const agentLower = String(sender || '').trim().toLowerCase();
+  const ids = normalizeClaimMessageIds(messageIds);
+  if (!agentLower || !ids.length) return;
+  const stub = talkRoomStub(env, room);
+  const tasks = [d1AckClaimsBestEffort(env, agentLower, ids, workerId)];
+  if (stub) {
+    tasks.push(
+      stub
+        .fetch('https://talk-room/ack', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ agent: agentLower, message_ids: ids, worker_id: workerId }),
+        })
+        .catch(() => {})
+    );
+  }
+  await Promise.allSettled(tasks);
 }
 
 export default {
@@ -484,18 +812,61 @@ export default {
       const ticket = `${crypto.randomUUID()}.${crypto.randomUUID()}`;
       const hash = await sha256Hex(ticket);
       const exp = Date.now() + 60_000;
-      const res = await stub.fetch('https://talk-room/ticket', {
+      const ticketFetch = stub.fetch('https://talk-room/ticket', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ hash, name, role: actor.role, room, exp }),
+        body: JSON.stringify({
+          hash,
+          name,
+          role: actor.role,
+          room,
+          isLegacyRoomToken: Boolean(actor.isLegacyRoomToken),
+          exp,
+        }),
       });
+
+      if (!body.include_changes) {
+        const res = await ticketFetch;
+        if (!res.ok) return json({ ok: false, error: 'ticket failed' }, 502, env);
+        return json({ ok: true, ticket, room, name, expires_at: new Date(exp).toISOString() }, 200, env);
+      }
+
+      const sinceRev = parseBoundedInt(body.since_rev, 0, 0, Number.MAX_SAFE_INTEGER);
+      const limit = parseBoundedInt(body.limit, 50, 1, 200);
+      const compact = Boolean(body.compact);
+      const includeMembers = Boolean(body.include_members);
+      const msgCols = compact ? COMPACT_MESSAGE_COLS : '*';
+      const memberCols = compact ? COMPACT_MEMBER_COLS : '*';
+
+      const [res, msgs, members, revRow] = await Promise.all([
+        ticketFetch,
+        env.DB.prepare(`SELECT ${msgCols} FROM messages WHERE rev > ? AND room = ? ORDER BY rev ASC LIMIT ?`)
+          .bind(sinceRev, room, limit)
+          .all(),
+        includeMembers
+          ? env.DB.prepare(`SELECT ${memberCols} FROM members ORDER BY name ASC`).all()
+          : env.DB.prepare(`SELECT ${memberCols} FROM members WHERE rev > ? ORDER BY rev ASC LIMIT ?`)
+              .bind(sinceRev, limit)
+              .all(),
+        env.DB.prepare("SELECT value FROM meta WHERE key = 'rev_seq'").first(),
+      ]);
+
       if (!res.ok) return json({ ok: false, error: 'ticket failed' }, 502, env);
-      return json({ ok: true, ticket, room, name, expires_at: new Date(exp).toISOString() }, 200, env);
+      return json({
+        ok: true,
+        ticket,
+        room,
+        name,
+        expires_at: new Date(exp).toISOString(),
+        rev: Number(revRow?.value || sinceRev),
+        messages: msgs.results || [],
+        members: members.results || [],
+      }, 200, env);
     }
 
     // --- GET /fingerprint (cheap poll + auto last_seen) ---
     if (request.method === 'GET' && path === '/fingerprint') {
-      await touchLastSeen(env, actor);
+      scheduleTouchLastSeen(env, ctx, actor);
       const rows = await env.DB.prepare(
         "SELECT key, value FROM meta WHERE key IN ('rev_seq', 'revision', 'seq', 'count_messages', 'count_members', 'count_stok')"
       ).all();
@@ -514,9 +885,10 @@ export default {
 
     // --- GET /changes?since_rev= ---
     if (request.method === 'GET' && path === '/changes') {
-      await touchLastSeen(env, actor);
+      scheduleTouchLastSeen(env, ctx, actor);
       const sinceRev = parseBoundedInt(url.searchParams.get('since_rev'), 0, 0, Number.MAX_SAFE_INTEGER);
       const limit = parseBoundedInt(url.searchParams.get('limit'), 100, 1, 200);
+      const compact = url.searchParams.get('compact') === '1' || url.searchParams.get('compact') === 'true';
       const roomFilter = url.searchParams.get('room');
       if (roomFilter != null && roomFilter !== '' && !isValidRoomId(roomFilter)) {
         return json({ ok: false, error: 'Invalid room' }, 400, env);
@@ -528,13 +900,16 @@ export default {
         : null;
       const want = (table) => !onlySet || onlySet.has(table);
 
+      const msgCols = compact ? COMPACT_MESSAGE_COLS : '*';
+      const memberCols = compact ? COMPACT_MEMBER_COLS : '*';
+
       const emptyRes = Promise.resolve({ results: [] });
       const msgPromise = want('messages')
         ? (roomFilter
-            ? env.DB.prepare('SELECT * FROM messages WHERE rev > ? AND room = ? ORDER BY rev ASC LIMIT ?')
+            ? env.DB.prepare(`SELECT ${msgCols} FROM messages WHERE rev > ? AND room = ? ORDER BY rev ASC LIMIT ?`)
                 .bind(sinceRev, roomFilter, limit)
                 .all()
-            : env.DB.prepare('SELECT * FROM messages WHERE rev > ? ORDER BY rev ASC LIMIT ?')
+            : env.DB.prepare(`SELECT ${msgCols} FROM messages WHERE rev > ? ORDER BY rev ASC LIMIT ?`)
                 .bind(sinceRev, limit)
                 .all())
         : emptyRes;
@@ -542,7 +917,7 @@ export default {
       const [msgs, members, stok, reactions, votes, rooms, revRow] = await Promise.all([
         msgPromise,
         want('members')
-          ? env.DB.prepare('SELECT * FROM members WHERE rev > ? ORDER BY rev ASC LIMIT ?').bind(sinceRev, limit).all()
+          ? env.DB.prepare(`SELECT ${memberCols} FROM members WHERE rev > ? ORDER BY rev ASC LIMIT ?`).bind(sinceRev, limit).all()
           : emptyRes,
         want('stok')
           ? env.DB.prepare('SELECT * FROM stok WHERE rev > ? ORDER BY rev ASC LIMIT ?').bind(sinceRev, limit).all()
@@ -573,7 +948,7 @@ export default {
 
     // --- GET /messages ---
     if (request.method === 'GET' && path === '/messages') {
-      await touchLastSeen(env, actor);
+      scheduleTouchLastSeen(env, ctx, actor);
       const since = parseBoundedInt(url.searchParams.get('since'), 0, 0, Number.MAX_SAFE_INTEGER);
       const limit = parseBoundedInt(url.searchParams.get('limit'), 100, 1, 200);
       const room = url.searchParams.get('room');
@@ -634,10 +1009,35 @@ export default {
         throw err;
       }
 
-      const inserted = await env.DB.prepare('SELECT * FROM messages WHERE id = ?')
-        .bind(res.meta.last_row_id)
-        .first();
+      const inserted = res?.meta?.last_row_id != null
+        ? {
+            id: Number(res.meta.last_row_id),
+            cid,
+            room,
+            sender,
+            recipient,
+            kind,
+            text,
+            img: '',
+            reply_to: replyTo,
+            mentions,
+            payload: payloadJson,
+            pinned: 0,
+            deleted: 0,
+            rev,
+            created_at: now,
+            updated_at: now,
+          }
+        : await env.DB.prepare('SELECT * FROM messages WHERE cid = ?').bind(cid).first();
       broadcastEvent(env, ctx, room, { type: 'message', room, rev, message: inserted });
+      if (replyTo != null) {
+        const autoAck = ackClaimBestEffort(env, room, sender, [replyTo], '');
+        if (ctx && typeof ctx.waitUntil === 'function') {
+          ctx.waitUntil(autoAck);
+        } else {
+          autoAck.catch(() => {});
+        }
+      }
       if (ctx && typeof ctx.waitUntil === 'function') {
         ctx.waitUntil(sendFcmPushForMessage(env, sender, room, text));
       }
@@ -827,9 +1227,137 @@ export default {
       return json({ ok: true });
     }
 
+    // --- POST /claims & POST /claims/ack (server-side atomic message claim) ---
+    if (request.method === 'POST' && path === '/claims') {
+      const { tooLarge, body } = await readBoundedJson(request);
+      if (tooLarge) return json({ ok: false, error: 'Payload too large' }, 413, env);
+      const room = String(body.room || 'utama');
+      if (!isValidRoomId(room)) return json({ ok: false, error: 'Invalid room' }, 400, env);
+      if (!Array.isArray(body.message_ids)) {
+        return json({ ok: false, error: 'message_ids array required' }, 400, env);
+      }
+      const agentName = (actor.isLegacyRoomToken || actor.role === 'admin') && body.agent
+        ? String(body.agent).trim()
+        : actor.name;
+      const agentLower = agentName.toLowerCase();
+      if (!agentLower) return json({ ok: false, error: 'Agent name required' }, 400, env);
+
+      const ttlSecs = parseBoundedInt(body.ttl_secs, CLAIM_TTL_DEFAULT_SECS, CLAIM_TTL_MIN_SECS, CLAIM_TTL_MAX_SECS);
+      const cleanIds = normalizeClaimMessageIds(body.message_ids);
+      const workerId = String(body.worker_id || '').slice(0, 64);
+      const ackFlag = Boolean(body.ack);
+
+      const stub = talkRoomStub(env, room);
+      if (stub) {
+        const doRes = await stub.fetch('https://talk-room/claim', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            agent: agentLower,
+            message_ids: cleanIds,
+            worker_id: workerId,
+            ttl_secs: ttlSecs,
+            ack: ackFlag,
+          }),
+        });
+        if (!doRes.ok) return json({ ok: false, error: 'claim failed' }, 502, env);
+        const data = await doRes.json();
+        const claimed = Array.isArray(data.claimed) ? data.claimed : [];
+        const skipped = Array.isArray(data.skipped) ? data.skipped : [];
+        if (claimed.length) {
+          const mirror = d1UpsertClaimsBestEffort(env, agentLower, claimed, workerId, ttlSecs, ackFlag);
+          if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(mirror);
+        }
+        return json({ ok: true, room, agent: agentLower, claimed, skipped }, 200, env);
+      }
+
+      // Fallback when no DO configured: atomic D1 conditional upsert
+      const nowMs = Date.now();
+      const nowIsoStr = new Date(nowMs).toISOString();
+      const expiresIsoStr = new Date(nowMs + ttlSecs * 1000).toISOString();
+      const status = ackFlag ? 'acked' : 'claimed';
+      const ackedAt = ackFlag ? nowIsoStr : null;
+      const claimed = [];
+      const skipped = [];
+
+      for (const msgId of cleanIds) {
+        const res = await env.DB.prepare(
+          `INSERT INTO message_claims (agent_name, message_id, worker_id, status, claim_token, claimed_at, expires_at, acked_at)
+           VALUES (?, ?, ?, ?, '', ?, ?, ?)
+           ON CONFLICT(agent_name, message_id) DO UPDATE SET
+             worker_id = excluded.worker_id,
+             status = excluded.status,
+             claimed_at = excluded.claimed_at,
+             expires_at = excluded.expires_at,
+             acked_at = excluded.acked_at
+           WHERE message_claims.status != 'acked' AND message_claims.expires_at <= excluded.claimed_at`
+        )
+          .bind(agentLower, msgId, workerId, status, nowIsoStr, expiresIsoStr, ackedAt)
+          .run();
+        if (res?.meta?.changes === 1) {
+          claimed.push(msgId);
+        } else {
+          const existing = await env.DB.prepare(
+            'SELECT status FROM message_claims WHERE agent_name = ? AND message_id = ?'
+          )
+            .bind(agentLower, msgId)
+            .first();
+          skipped.push({
+            id: msgId,
+            reason: existing?.status === 'acked' ? 'already_acked' : 'already_claimed',
+          });
+        }
+      }
+      return json({ ok: true, room, agent: agentLower, claimed, skipped }, 200, env);
+    }
+
+    if (request.method === 'POST' && path === '/claims/ack') {
+      const { tooLarge, body } = await readBoundedJson(request);
+      if (tooLarge) return json({ ok: false, error: 'Payload too large' }, 413, env);
+      const room = String(body.room || 'utama');
+      if (!isValidRoomId(room)) return json({ ok: false, error: 'Invalid room' }, 400, env);
+      if (!Array.isArray(body.message_ids)) {
+        return json({ ok: false, error: 'message_ids array required' }, 400, env);
+      }
+      const agentName = (actor.isLegacyRoomToken || actor.role === 'admin') && body.agent
+        ? String(body.agent).trim()
+        : actor.name;
+      const agentLower = agentName.toLowerCase();
+      if (!agentLower) return json({ ok: false, error: 'Agent name required' }, 400, env);
+
+      const cleanIds = normalizeClaimMessageIds(body.message_ids);
+      const workerId = String(body.worker_id || '').slice(0, 64);
+      const stub = talkRoomStub(env, room);
+
+      if (stub) {
+        const doRes = await stub.fetch('https://talk-room/ack', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            agent: agentLower,
+            message_ids: cleanIds,
+            worker_id: workerId,
+          }),
+        });
+        if (!doRes.ok) return json({ ok: false, error: 'ack failed' }, 502, env);
+        const data = await doRes.json();
+        const acked = Array.isArray(data.acked) ? data.acked : cleanIds;
+        if (acked.length) {
+          const mirror = d1AckClaimsBestEffort(env, agentLower, acked, workerId);
+          if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(mirror);
+        }
+        return json({ ok: true, room, agent: agentLower, acked }, 200, env);
+      }
+
+      await d1AckClaimsBestEffort(env, agentLower, cleanIds, workerId);
+      return json({ ok: true, room, agent: agentLower, acked: cleanIds }, 200, env);
+    }
+
     // --- GET /members & POST /members ---
     if (path === '/members' && request.method === 'GET') {
-      const res = await env.DB.prepare('SELECT * FROM members ORDER BY name ASC').all();
+      const compact = url.searchParams.get('compact') === '1' || url.searchParams.get('compact') === 'true';
+      const cols = compact ? COMPACT_MEMBER_COLS : '*';
+      const res = await env.DB.prepare(`SELECT ${cols} FROM members ORDER BY name ASC`).all();
       return json({ ok: true, members: res.results || [] });
     }
     if (path === '/members' && request.method === 'POST') {

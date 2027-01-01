@@ -22,10 +22,11 @@ import {
   writeFileSync,
   writeSync,
 } from 'node:fs';
-import { dirname } from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { dirname, join } from 'node:path';
+import { createHash, randomBytes } from 'node:crypto';
 
 const MAX_ACKED_IDS = 300;
+const MAX_WAKE_META = 100;
 const ACKED_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 const LOCK_STALE_MS = 5000;
 const LOCK_TIMEOUT_MS = 2000;
@@ -72,6 +73,23 @@ export function parseParity(raw) {
     }
   }
   throw new Error(`Invalid MUSE_TALK_ID_PARITY: "${raw}" (use all, even, odd, or mod:rem)`);
+}
+
+/**
+ * Infer parity filter from explicit env/flag, or fall back to workerId / statePath.
+ * - Explicit 'all' or 'none' -> null (override)
+ * - Explicit non-empty -> parseParity(rawParity)
+ * - Empty/unset -> worker '1' / *rev-1.json -> even; worker '2' / *rev-2.json -> odd; else null
+ */
+export function inferParity(rawParity, { workerId = '', statePath = '' } = {}) {
+  const norm = String(rawParity ?? '').trim().toLowerCase();
+  if (norm === 'all' || norm === 'none') return null;
+  if (norm !== '') return parseParity(rawParity);
+  const w = String(workerId || '').trim();
+  const s = String(statePath || '');
+  if (w === '1' || /rev-1\.json$/i.test(s)) return parseParity('even');
+  if (w === '2' || /rev-2\.json$/i.test(s)) return parseParity('odd');
+  return null;
 }
 
 export function matchesParity(msgId, parity) {
@@ -156,24 +174,26 @@ export function classifyMessage(
   { myNameLower, room, ownerNames, ignoredSenders, divisiTags, parity }
 ) {
   if (!msg || Number(msg.deleted || 0) === 1) {
-    return { relevant: false, directMention: false, reason: 'deleted' };
+    return { relevant: false, directMention: false, reason: 'deleted', isOwner: false, isBareMention: false };
   }
 
   const senderLower = String(msg.sender || '').trim().toLowerCase();
   if (!senderLower || ignoredSenders.has(senderLower)) {
-    return { relevant: false, directMention: false, reason: 'ignored_sender' };
+    return { relevant: false, directMention: false, reason: 'ignored_sender', isOwner: false, isBareMention: false };
   }
 
   if (ownerNames && ownerNames.size > 0 && !ownerNames.has(senderLower)) {
-    return { relevant: false, directMention: false, reason: 'non_owner' };
+    return { relevant: false, directMention: false, reason: 'non_owner', isOwner: false, isBareMention: false };
   }
 
+  const isOwner = ownerNames && ownerNames.size > 0 ? ownerNames.has(senderLower) : true;
+
   if (msg.room && room && msg.room !== room) {
-    return { relevant: false, directMention: false, reason: 'other_room' };
+    return { relevant: false, directMention: false, reason: 'other_room', isOwner, isBareMention: false };
   }
 
   if (!matchesParity(msg.id, parity)) {
-    return { relevant: false, directMention: false, reason: 'other_parity' };
+    return { relevant: false, directMention: false, reason: 'other_parity', isOwner, isBareMention: false };
   }
 
   const textWithoutMentions = String(msg.text || '')
@@ -187,33 +207,66 @@ export function classifyMessage(
   const recipientLower = String(msg.recipient || 'semua').trim().toLowerCase();
   if (recipientLower && recipientLower !== 'semua' && recipientLower !== 'all') {
     if (isMyName(recipientLower)) {
-      return { relevant: true, directMention: hasBodyContent, reason: 'direct_recipient' };
+      return {
+        relevant: true,
+        directMention: hasBodyContent,
+        reason: 'direct_recipient',
+        isOwner,
+        isBareMention: !hasBodyContent,
+      };
     }
     if (divisiTags && divisiTags.has(recipientLower)) {
-      return { relevant: true, directMention: false, reason: 'divisi_recipient' };
+      return {
+        relevant: true,
+        directMention: false,
+        reason: 'divisi_recipient',
+        isOwner,
+        isBareMention: !hasBodyContent,
+      };
     }
-    return { relevant: false, directMention: false, reason: 'other_recipient' };
+    return { relevant: false, directMention: false, reason: 'other_recipient', isOwner, isBareMention: false };
   }
 
   const mentioned = extractMentions(msg);
   if (mentioned.size > 0) {
     if (mentioned.has(myNameLower) || (myNameHyphen !== myNameLower && mentioned.has(myNameHyphen))) {
-      return { relevant: true, directMention: hasBodyContent, reason: 'direct_mention' };
+      return {
+        relevant: true,
+        directMention: hasBodyContent,
+        reason: 'direct_mention',
+        isOwner,
+        isBareMention: !hasBodyContent,
+      };
     }
     if (mentioned.has('semua') || mentioned.has('all')) {
-      return { relevant: true, directMention: false, reason: 'broadcast_mention' };
+      return { relevant: true, directMention: false, reason: 'broadcast_mention', isOwner, isBareMention: false };
     }
     if (divisiTags) {
       for (const tag of divisiTags) {
         if (mentioned.has(tag)) {
-          return { relevant: true, directMention: false, reason: 'divisi_mention' };
+          return {
+            relevant: true,
+            directMention: false,
+            reason: 'divisi_mention',
+            isOwner,
+            isBareMention: !hasBodyContent,
+          };
         }
       }
     }
-    return { relevant: false, directMention: false, reason: 'other_mention' };
+    return { relevant: false, directMention: false, reason: 'other_mention', isOwner, isBareMention: false };
   }
 
-  return { relevant: true, directMention: false, reason: 'room_broadcast' };
+  return { relevant: true, directMention: false, reason: 'room_broadcast', isOwner, isBareMention: false };
+}
+
+export function resolveDebounceMs(
+  cls,
+  { directDebounceMs = 0, ownerBroadcastDebounceMs = 300, debounceMs = 1500 } = {}
+) {
+  if (cls?.directMention) return directDebounceMs;
+  if (cls?.isOwner && !cls?.isBareMention) return ownerBroadcastDebounceMs;
+  return debounceMs;
 }
 
 export function emptyState() {
@@ -222,6 +275,7 @@ export function emptyState() {
     highWaterRev: 0,
     pending: {},
     ackedIds: {},
+    wakeMeta: {},
     membersCache: null,
   };
 }
@@ -270,6 +324,19 @@ export function normalizeState(raw) {
     }
   }
 
+  if (raw.wakeMeta && typeof raw.wakeMeta === 'object') {
+    for (const [id, entry] of Object.entries(raw.wakeMeta)) {
+      if (!entry || typeof entry !== 'object') continue;
+      base.wakeMeta[String(id)] = {
+        rev: Math.max(0, Number(entry.rev || 0)),
+        msgCreatedAt: entry.msgCreatedAt || null,
+        detectedAt: entry.detectedAt || null,
+        wakeAt: entry.wakeAt || null,
+        worker: entry.worker || null,
+      };
+    }
+  }
+
   if (raw.membersCache && typeof raw.membersCache === 'object') {
     base.membersCache = {
       fetchedAt: Number(raw.membersCache.fetchedAt || 0),
@@ -313,6 +380,19 @@ export function pruneAndRecomputeRev(state, { now = Date.now(), maxRetries = 2 }
   const entries = Object.entries(state.ackedIds).filter(([, ts]) => now - Number(ts) <= ACKED_TTL_MS);
   entries.sort((a, b) => Number(b[1]) - Number(a[1]));
   state.ackedIds = Object.fromEntries(entries.slice(0, MAX_ACKED_IDS));
+
+  // 3b. Prune wakeMeta ring buffer (max 100 entries within 6h TTL)
+  const wakeEntries = Object.entries(state.wakeMeta || {})
+    .map(([id, entry]) => {
+      const tsStr = entry?.wakeAt || entry?.detectedAt || '';
+      const ts = tsStr ? Date.parse(tsStr) : NaN;
+      return { id, entry, ts: Number.isFinite(ts) ? ts : 0 };
+    })
+    .filter((item) => item.ts === 0 || now - item.ts <= ACKED_TTL_MS);
+  wakeEntries.sort((a, b) => b.ts - a.ts);
+  state.wakeMeta = Object.fromEntries(
+    wakeEntries.slice(0, MAX_WAKE_META).map((item) => [item.id, item.entry])
+  );
 
   // 4. Recompute safe committed rev (NEVER advance past any unacked pending message)
   const pendingRevs = Object.values(state.pending)
@@ -453,6 +533,17 @@ function mergeStates(disk, memState) {
   // Start rev from max of mem and disk, then clamp safely below min pending rev
   merged.rev = Math.max(memState.rev || 0, disk.rev || 0);
 
+  // Merge wakeMeta
+  merged.wakeMeta = { ...(disk.wakeMeta || {}) };
+  for (const [id, entry] of Object.entries(memState.wakeMeta || {})) {
+    const prev = merged.wakeMeta[id];
+    const entryTs = Date.parse(entry?.wakeAt || entry?.detectedAt || '') || 0;
+    const prevTs = Date.parse(prev?.wakeAt || prev?.detectedAt || '') || 0;
+    if (!prev || entryTs >= prevTs) {
+      merged.wakeMeta[id] = entry;
+    }
+  }
+
   if (memState.membersCache && (!disk.membersCache || memState.membersCache.fetchedAt >= disk.membersCache.fetchedAt)) {
     merged.membersCache = memState.membersCache;
   } else {
@@ -467,6 +558,7 @@ function syncMemState(memState, merged) {
   memState.highWaterRev = merged.highWaterRev;
   memState.pending = merged.pending;
   memState.ackedIds = merged.ackedIds;
+  memState.wakeMeta = merged.wakeMeta;
   memState.membersCache = merged.membersCache;
 }
 
@@ -493,7 +585,16 @@ export function claimPendingAndSave(
   statePath,
   memState,
   hits,
-  { detectedAtIso, wakeAtIso, inFlightMs = 120_000, now = Date.now(), maxRetries = 2 } = {}
+  {
+    detectedAtIso,
+    wakeAtIso,
+    inFlightMs = 120_000,
+    now = Date.now(),
+    maxRetries = 2,
+    parity = null,
+    ackBeforeWake = false,
+    workerId = null,
+  } = {}
 ) {
   return withStateLock(statePath, () => {
     const disk = loadState(statePath);
@@ -509,6 +610,7 @@ export function claimPendingAndSave(
 
     for (const m of hits || []) {
       if (!m || m.id == null) continue;
+      if (parity && !matchesParity(m.id, parity)) continue;
       const id = String(m.id);
       if (seen.has(id)) continue;
       seen.add(id);
@@ -522,14 +624,32 @@ export function claimPendingAndSave(
       deliverable.push(m);
       const msgRev = Number(m.rev || 0);
       if (msgRev > merged.highWaterRev) merged.highWaterRev = msgRev;
-      merged.pending[id] = {
-        rev: msgRev || prev?.rev || merged.highWaterRev || merged.rev + 1,
-        inflightUntil: exp,
-        attempts: (prev?.attempts || 0) + 1,
-        detectedAt: prev?.detectedAt || detectedAtIso,
-        wakeAt: wakeAtIso,
-        msgCreatedAt: m.created_at || prev?.msgCreatedAt || null,
+
+      const prevWake = merged.wakeMeta[id];
+      const detectedAt = prev?.detectedAt || prevWake?.detectedAt || detectedAtIso || null;
+      const msgCreatedAt = m.created_at || prev?.msgCreatedAt || prevWake?.msgCreatedAt || null;
+
+      merged.wakeMeta[id] = {
+        rev: msgRev || prev?.rev || prevWake?.rev || merged.highWaterRev || merged.rev + 1,
+        msgCreatedAt,
+        detectedAt,
+        wakeAt: wakeAtIso || null,
+        worker: workerId || prevWake?.worker || null,
       };
+
+      if (ackBeforeWake) {
+        merged.ackedIds[id] = now;
+        delete merged.pending[id];
+      } else {
+        merged.pending[id] = {
+          rev: msgRev || prev?.rev || merged.highWaterRev || merged.rev + 1,
+          inflightUntil: exp,
+          attempts: (prev?.attempts || 0) + 1,
+          detectedAt,
+          wakeAt: wakeAtIso,
+          msgCreatedAt,
+        };
+      }
     }
 
     pruneAndRecomputeRev(merged, { now, maxRetries });
@@ -542,22 +662,37 @@ export function claimPendingAndSave(
 /**
  * Commit acknowledgement for pending messages in a worker state file AFTER
  * the agent successfully replies (or explicitly acks).
- * Returns metadata about acked IDs & timing (detectedAt, wakeAt) for metrics.
+ * Returns metadata about acked IDs & timing (msgCreatedAt, detectedAt, wakeAt) for metrics.
  */
 export function commitAck(
   statePath,
   { ackIds = [], ackRev = 0, sendStartedAtMs = Date.now(), maxRetries = 2 } = {}
 ) {
   if (!statePath || !existsSync(statePath)) {
-    return { updated: false, ackedIds: [], rev: 0, detectedAt: null, wakeAt: null };
+    return { updated: false, ackedIds: [], rev: 0, msgCreatedAt: null, detectedAt: null, wakeAt: null };
   }
   return withStateLock(statePath, () => {
     const state = loadState(statePath);
     const now = Date.now();
     const explicitSet = new Set(ackIds.map((x) => String(x)).filter(Boolean));
     const acked = [];
+    const matchedIds = new Set();
+    let earliestMsgCreatedAt = null;
     let earliestDetectedAt = null;
     let latestWakeAt = null;
+
+    function recordTiming(entry) {
+      if (!entry) return;
+      if (entry.msgCreatedAt && (!earliestMsgCreatedAt || entry.msgCreatedAt < earliestMsgCreatedAt)) {
+        earliestMsgCreatedAt = entry.msgCreatedAt;
+      }
+      if (entry.detectedAt && (!earliestDetectedAt || entry.detectedAt < earliestDetectedAt)) {
+        earliestDetectedAt = entry.detectedAt;
+      }
+      if (entry.wakeAt && (!latestWakeAt || entry.wakeAt > latestWakeAt)) {
+        latestWakeAt = entry.wakeAt;
+      }
+    }
 
     for (const [id, entry] of Object.entries(state.pending)) {
       const matchExplicit = explicitSet.size > 0 && explicitSet.has(id);
@@ -567,21 +702,42 @@ export function commitAck(
 
       if (matchExplicit || matchDefault) {
         acked.push(Number.isFinite(Number(id)) ? Number(id) : id);
+        matchedIds.add(id);
         state.ackedIds[id] = now;
         if (entry.rev > state.highWaterRev) state.highWaterRev = entry.rev;
-        if (entry.detectedAt && (!earliestDetectedAt || entry.detectedAt < earliestDetectedAt)) {
-          earliestDetectedAt = entry.detectedAt;
-        }
-        if (entry.wakeAt && (!latestWakeAt || entry.wakeAt > latestWakeAt)) {
-          latestWakeAt = entry.wakeAt;
-        }
+        recordTiming(entry);
         delete state.pending[id];
       }
     }
 
     for (const id of explicitSet) {
       if (!state.ackedIds[id]) state.ackedIds[id] = now;
+      if (!matchedIds.has(id) && state.wakeMeta?.[id]) {
+        const meta = state.wakeMeta[id];
+        if (meta.rev > state.highWaterRev) state.highWaterRev = meta.rev;
+        recordTiming(meta);
+      }
     }
+
+    // When ackBeforeWake already moved messages out of pending into wakeMeta and no explicit ackIds were given,
+    // correlate with the most recent wakeMeta entry detected before sendStartedAtMs + 1000.
+    if (explicitSet.size === 0 && acked.length === 0 && state.wakeMeta) {
+      let bestMeta = null;
+      let bestTs = -1;
+      for (const meta of Object.values(state.wakeMeta)) {
+        const detectedMs = meta?.detectedAt ? Date.parse(meta.detectedAt) : 0;
+        if (detectedMs && detectedMs > sendStartedAtMs + 1000) continue;
+        const wakeMs = meta?.wakeAt ? Date.parse(meta.wakeAt) : detectedMs;
+        if (wakeMs >= bestTs) {
+          bestTs = wakeMs;
+          bestMeta = meta;
+        }
+      }
+      if (bestMeta) {
+        recordTiming(bestMeta);
+      }
+    }
+
     if (ackRev > state.highWaterRev) {
       state.highWaterRev = ackRev;
     }
@@ -595,10 +751,73 @@ export function commitAck(
       rev: state.rev,
       highWaterRev: state.highWaterRev,
       remainingPending: Object.keys(state.pending).length,
+      msgCreatedAt: earliestMsgCreatedAt,
       detectedAt: earliestDetectedAt,
       wakeAt: latestWakeAt,
     };
   });
+}
+
+export function loadSharedMembersCache(cachePath) {
+  try {
+    if (!cachePath || !existsSync(cachePath)) return null;
+    if (isSymlink(cachePath)) return null;
+    const raw = JSON.parse(readFileSync(cachePath, 'utf8'));
+    if (!raw || typeof raw !== 'object') return null;
+    return {
+      fetchedAt: Number(raw.fetchedAt || 0),
+      agents: Array.isArray(raw.agents)
+        ? raw.agents.map((a) => String(a || '').trim().toLowerCase()).filter(Boolean)
+        : [],
+      myDivisi: typeof raw.myDivisi === 'string' ? raw.myDivisi : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveSharedMembersCache(cachePath, cache) {
+  if (!cachePath || !cache) return;
+  try {
+    writeStateAtomic(cachePath, {
+      fetchedAt: Number(cache.fetchedAt || Date.now()),
+      agents: Array.isArray(cache.agents) ? cache.agents : [],
+      myDivisi: typeof cache.myDivisi === 'string' ? cache.myDivisi : '',
+    });
+  } catch {}
+}
+
+export function detectLegacyArtifacts({ homeDir = process.env.HOME || '', statePath = '' } = {}) {
+  const warnings = [];
+  if (!homeDir) return warnings;
+  const legacyFiles = [
+    '.muse-talk-hook.sh',
+    '.muse-talk-rev.json',
+    '.muse-talk.lock',
+    '.muse-talk-inbox.jsonl',
+  ];
+  for (const name of legacyFiles) {
+    const fullPath = join(homeDir, name);
+    if (statePath && fullPath === statePath) continue;
+    try {
+      if (existsSync(fullPath)) {
+        warnings.push(`Legacy artifact detected: ~/${name} (may conflict with v3 dual-worker setup)`);
+      }
+    } catch {}
+  }
+  return warnings;
+}
+
+export function computeDeterministicCid({ name = 'agent', room = 'utama', replyTo = 0, text = '' } = {}) {
+  const normText = String(text || '').trim().replace(/\s+/g, ' ');
+  const digest = createHash('sha256')
+    .update(`${name}|${room}|${replyTo}|${normText}`)
+    .digest('hex')
+    .slice(0, 16);
+  const safePrefix = String(name || 'agent').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32) || 'agent';
+  const safeRoom = String(room || 'utama').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32) || 'utama';
+  const safeReplyTo = String(replyTo ?? '0').replace(/[^A-Za-z0-9_-]/g, '') || '0';
+  return `${safePrefix}-${safeRoom}-${safeReplyTo}-${digest}`.slice(0, 128);
 }
 
 /**
