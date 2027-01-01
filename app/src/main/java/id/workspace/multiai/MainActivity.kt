@@ -151,6 +151,7 @@ class MainActivity : ComponentActivity() {
 
             var ipCheckResult by remember { mutableStateOf<IpCheckResult?>(null) }
             var isCheckingIp by remember { mutableStateOf(false) }
+            var isCheckingUpdate by remember { mutableStateOf(false) }
             var updateProgress by remember { mutableStateOf<Float?>(null) }
             var availableUpdate by remember { mutableStateOf<UpdateManifest?>(null) }
             var broadcastQueue by remember { mutableStateOf<BroadcastQueueState?>(null) }
@@ -574,6 +575,7 @@ class MainActivity : ComponentActivity() {
                                     webViewStatus = webViewStatus,
                                     ipCheckResult = ipCheckResult,
                                     isCheckingIp = isCheckingIp,
+                                    isCheckingUpdate = isCheckingUpdate,
                                     updateProgress = updateProgress,
                                     availableUpdate = availableUpdate,
                                     onSelectTheme = { t ->
@@ -630,24 +632,26 @@ class MainActivity : ComponentActivity() {
                                             isCheckingIp = false
                                         }
                                     },
-                                    onUpdateManifestUrl = { url ->
-                                        scope.launch {
-                                            WorkspaceStore.updateSettings(this@MainActivity) {
-                                                it.copy(updateManifestUrl = url)
-                                            }
-                                        }
-                                    },
                                     onCheckUpdate = {
-                                        scope.launch {
-                                            val res = AppUpdater.fetchManifest(settings.updateManifestUrl)
-                                            res.onSuccess { manifest ->
-                                                if (manifest.versionCode > BuildConfig.VERSION_CODE) {
-                                                    availableUpdate = manifest
-                                                } else {
-                                                    snackbarHostState.showSnackbar(Strings.upToDate(lang))
+                                        if (!isCheckingUpdate && updateProgress == null) {
+                                            scope.launch {
+                                                isCheckingUpdate = true
+                                                try {
+                                                    val res = AppUpdater.fetchManifest(settings)
+                                                    res.onSuccess { manifest ->
+                                                        if (manifest.versionCode > BuildConfig.VERSION_CODE) {
+                                                            availableUpdate = manifest
+                                                        } else {
+                                                            snackbarHostState.showSnackbar(Strings.upToDate(lang))
+                                                        }
+                                                    }.onFailure { err ->
+                                                        snackbarHostState.showSnackbar(
+                                                            Strings.updateCheckFailed(lang, err.message)
+                                                        )
+                                                    }
+                                                } finally {
+                                                    isCheckingUpdate = false
                                                 }
-                                            }.onFailure { err ->
-                                                snackbarHostState.showSnackbar("Update error: ${err.message}")
                                             }
                                         }
                                     },
@@ -665,7 +669,9 @@ class MainActivity : ComponentActivity() {
                                                     snackbarHostState.showSnackbar(Strings.grantInstallPerm(lang))
                                                 }
                                             }.onFailure { err ->
-                                                snackbarHostState.showSnackbar("SHA-256 / Download error: ${err.message}")
+                                                snackbarHostState.showSnackbar(
+                                                    Strings.updateDownloadFailed(lang, err.message)
+                                                )
                                             }
                                         }
                                     },

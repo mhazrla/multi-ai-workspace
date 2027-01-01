@@ -2,8 +2,8 @@
 // Zero external dependencies (Node.js 18+ / 22+ built-in fetch).
 // Usage:
 //   MUSE_TALK_CF_URL=https://...workers.dev \
-//   MUSE_TALK_CF_TOKEN=... MUSE_TALK_CF_NAME=Laras \
-//   node client/bridge-cloudflare.mjs send [--worker 1] [--room utama] [--reply-to 42] "Siap Bos"
+//   MUSE_TALK_CF_TOKEN=... MUSE_TALK_CF_NAME=NewAgent \
+//   node client/bridge-cloudflare.mjs send [--worker 1] [--room utama] [--reply-to 42] "Checking now"
 
 import { readFileSync, existsSync, realpathSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';

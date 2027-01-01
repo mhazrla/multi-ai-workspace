@@ -1,28 +1,28 @@
 #!/usr/bin/env node
-// Hook long-poll v3: pakai /ws terautentikasi + filter owner/anti-loop + paritas worker
-// + state rev aman (tidak maju sebelum ack/balas) + direct-mention fast path + timing log opsional.
+// Hook long-poll v3: authenticated /ws + owner/anti-loop filter + worker parity
+// + safe rev state (never advances before ack/reply) + direct-mention fast path + optional timing log.
 //
-// Exit 10 + JSON { rev, max_rev, room, worker, parity, messages, timing } bila ada pesan relevan.
-// Exit 0 bila timeout / putus / tidak ada pesan relevan / --dry-run.
+// Exit 10 + JSON { rev, max_rev, room, worker, parity, messages, timing } when relevant messages arrive.
+// Exit 0 on timeout / disconnect / no relevant messages / --dry-run.
 //
 // Env:
 //   MUSE_TALK_CF_URL               https://...workers.dev
-//   MUSE_TALK_CF_TOKEN             token ruangan/member (jangan pernah di-log)
-//   MUSE_TALK_CF_NAME              nama agent unik (mis. Bimo / Dono / Cahyo / Laras)
+//   MUSE_TALK_CF_TOKEN             room/member token (never log)
+//   MUSE_TALK_CF_NAME              unique agent name (e.g. AgentOne / AgentTwo / NewAgent)
 //   MUSE_TALK_ROOM                 utama (default)
-//   MUSE_TALK_REV_STATE            path state rev per worker (mis. ~/.muse-talk-rev-1.json)
-//   MUSE_TALK_WORKER_ID            label worker opsional (mis. 1 / 2)
-//   MUSE_TALK_ID_PARITY            filter paritas id pesan: all (default) | even | odd | mod:rem
-//   MUSE_TALK_OWNER_NAMES          daftar nama Owner dipisah koma (mis. "Bos Hilmy"); pesan non-owner diabaikan
-//   MUSE_TALK_IGNORE_SENDERS       daftar nama pengirim yang diabaikan (otomatis ditambah role=agent dari /members)
-//   MUSE_TALK_DIVISI               tag/divisi opsional dipisah koma (mis. RnD,Social Media)
-//   MUSE_TALK_LONGPOLL_SECS        durasi tunggu detik (default 240)
-//   MUSE_TALK_INFLIGHT_SECS        TTL dedupe per message.id dalam detik (default 120)
-//   MUSE_TALK_DEBOUNCE_SECS        jeda gabung pesan beruntun non-mention-langsung dalam detik (default 3)
-//   MUSE_TALK_DIRECT_DEBOUNCE_SECS jeda untuk mention langsung @AgentName dengan isi (default 0)
-//   MUSE_TALK_MAX_RETRIES          maksimal percobaan kirim ulang jika pesan pending tak kunjung di-ack (default 2)
-//   MUSE_TALK_MEMBERS_CACHE_SECS   TTL cache /members di state file dalam detik (default 300)
-//   MUSE_TALK_TIMING_LOG           path file JSONL opsional untuk log metrik latensi (tanpa isi pesan/token)
+//   MUSE_TALK_REV_STATE            per-worker rev state path (e.g. ~/.muse-talk-rev-1.json)
+//   MUSE_TALK_WORKER_ID            optional worker label (e.g. 1 / 2)
+//   MUSE_TALK_ID_PARITY            message ID parity filter: all (default) | even | odd | mod:rem
+//   MUSE_TALK_OWNER_NAMES          comma-separated Owner names (e.g. "Owner"); non-owner messages are ignored
+//   MUSE_TALK_IGNORE_SENDERS       comma-separated ignored senders (auto-includes role=agent from /members)
+//   MUSE_TALK_DIVISI               optional comma-separated tags/divisions (e.g. Research,Content)
+//   MUSE_TALK_LONGPOLL_SECS        wait duration in seconds (default 240)
+//   MUSE_TALK_INFLIGHT_SECS        in-flight dedupe TTL per message.id in seconds (default 120)
+//   MUSE_TALK_DEBOUNCE_SECS        burst debounce for non-direct messages in seconds (default 3)
+//   MUSE_TALK_DIRECT_DEBOUNCE_SECS debounce for direct @AgentName mentions with body in seconds (default 0)
+//   MUSE_TALK_MAX_RETRIES          max retry attempts for unacked pending messages (default 2)
+//   MUSE_TALK_MEMBERS_CACHE_SECS   /members cache TTL in state file in seconds (default 300)
+//   MUSE_TALK_TIMING_LOG           optional JSONL latency metrics log path (no message text or token)
 
 import { accessSync, constants } from 'node:fs';
 import { dirname } from 'node:path';

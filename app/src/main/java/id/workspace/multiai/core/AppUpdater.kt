@@ -6,6 +6,7 @@ import android.net.Uri
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import id.workspace.multiai.BuildConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -27,6 +28,8 @@ data class UpdateManifest(
 )
 
 object AppUpdater {
+    private class UpdateException(message: String) : Exception(message)
+
     private val json = Json { ignoreUnknownKeys = true }
     private val hexRegex = Regex("^[0-9a-fA-F]{64}$")
 
@@ -39,10 +42,15 @@ object AppUpdater {
             .build()
     }
 
+    suspend fun fetchManifest(settings: AppSettings): Result<UpdateManifest> =
+        fetchManifest(settings.updateManifestUrl.ifBlank { AppSettings().updateManifestUrl })
+
     suspend fun fetchManifest(url: String): Result<UpdateManifest> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             val cleanUrl = url.trim()
-            require(cleanUrl.startsWith("https://")) { "Manifest URL must use HTTPS" }
+            if (!cleanUrl.startsWith("https://")) {
+                throw UpdateException("Update service unavailable")
+            }
             val req = Request.Builder()
                 .url(cleanUrl)
                 .header("User-Agent", "Slotra-Android/${BuildConfig.VERSION_NAME}")
@@ -50,14 +58,22 @@ object AppUpdater {
                 .build()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    if (resp.code == 403 || resp.code == 404) {
-                        error("HTTP ${resp.code} (pastikan repo GitHub Public dan sudah ada Release dengan update.json)")
-                    }
-                    error("HTTP ${resp.code}")
+                    throw UpdateException("HTTP ${resp.code}")
                 }
                 val body = resp.body?.string().orEmpty()
-                json.decodeFromString<UpdateManifest>(body)
+                val manifest = try {
+                    json.decodeFromString<UpdateManifest>(body)
+                } catch (_: Exception) {
+                    throw UpdateException("Invalid update response")
+                }
+                Result.success(manifest)
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: UpdateException) {
+            Result.failure(e)
+        } catch (_: Exception) {
+            Result.failure(UpdateException("Network error"))
         }
     }
 
@@ -66,31 +82,35 @@ object AppUpdater {
         manifest: UpdateManifest,
         onProgress: (Float) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
-        runCatching {
-            require(hexRegex.matches(manifest.sha256.trim())) {
-                "Manifest SHA-256 missing or invalid"
+        var outFile: File? = null
+        try {
+            if (!hexRegex.matches(manifest.sha256.trim())) {
+                throw UpdateException("Invalid checksum metadata")
             }
-            require(manifest.apkUrl.trim().startsWith("https://")) {
-                "APK URL must use HTTPS"
+            val cleanApkUrl = manifest.apkUrl.trim()
+            if (!cleanApkUrl.startsWith("https://")) {
+                throw UpdateException("Invalid download configuration")
             }
 
             val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-            val outFile = File(updatesDir, "update-${manifest.versionCode}.apk")
-            if (outFile.exists()) outFile.delete()
+            val targetFile = File(updatesDir, "update-${manifest.versionCode}.apk").also {
+                if (it.exists()) it.delete()
+                outFile = it
+            }
 
             val req = Request.Builder()
-                .url(manifest.apkUrl.trim())
+                .url(cleanApkUrl)
                 .header("User-Agent", "Slotra-Android/${BuildConfig.VERSION_NAME}")
                 .build()
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                val body = resp.body ?: error("Empty APK body")
+                if (!resp.isSuccessful) throw UpdateException("HTTP ${resp.code}")
+                val body = resp.body ?: throw UpdateException("Empty download response")
                 val total = body.contentLength()
                 val digest = MessageDigest.getInstance("SHA-256")
                 var readTotal = 0L
 
                 body.byteStream().use { input ->
-                    FileOutputStream(outFile).use { output ->
+                    FileOutputStream(targetFile).use { output ->
                         val buf = ByteArray(16384)
                         while (true) {
                             val n = input.read(buf)
@@ -107,11 +127,20 @@ object AppUpdater {
 
                 val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
                 if (!actualSha.equals(manifest.sha256.trim(), ignoreCase = true)) {
-                    outFile.delete()
-                    error("SHA-256 mismatch")
+                    targetFile.delete()
+                    throw UpdateException("SHA-256 mismatch")
                 }
             }
-            outFile
+            Result.success(targetFile)
+        } catch (e: CancellationException) {
+            outFile?.let { if (it.exists()) it.delete() }
+            throw e
+        } catch (e: UpdateException) {
+            outFile?.let { if (it.exists()) it.delete() }
+            Result.failure(e)
+        } catch (_: Exception) {
+            outFile?.let { if (it.exists()) it.delete() }
+            Result.failure(UpdateException("Download failed"))
         }
     }
 

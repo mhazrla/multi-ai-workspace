@@ -188,7 +188,7 @@ elif [[ -f "$ENV_FILE" ]]; then
   fi
 
   if [[ -n "$LOADED_NAME" ]]; then
-    ok "Agent name configured: ${LOADED_NAME} (room=${LOADED_ROOM}, divisi=${LOADED_DIVISI:-none})"
+    ok "Agent name configured: ${LOADED_NAME} (room=${LOADED_ROOM}, division=${LOADED_DIVISI:-none})"
   else
     fail "MUSE_TALK_CF_NAME missing in ${ENV_FILE}"
   fi

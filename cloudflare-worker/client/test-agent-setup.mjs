@@ -130,17 +130,17 @@ test('talk-state: parity parsing and matching', () => {
 
 test('talk-state: owner filter, direct mention vs bare mention vs divisi vs other agent', () => {
   const baseCfg = {
-    myNameLower: 'laras',
+    myNameLower: 'newagent',
     room: 'utama',
-    ownerNames: parseListLower('Bos Hilmy'),
-    ignoredSenders: new Set(['laras', 'bimo', 'dono', 'cahyo']),
-    divisiTags: buildDivisiTags('RnD,Social Media'),
+    ownerNames: parseListLower('Owner'),
+    ignoredSenders: new Set(['newagent', 'agentone', 'agenttwo']),
+    divisiTags: buildDivisiTags('Research,Content'),
     parity: parseParity('even'),
   };
 
   // Owner direct mention with body -> relevant + directMention=true
   const direct = classifyMessage(
-    { id: 100, sender: 'Bos Hilmy', room: 'utama', text: '@Laras tolong riset tren IG' },
+    { id: 100, sender: 'Owner', room: 'utama', text: '@NewAgent please research trends' },
     baseCfg
   );
   assert.equal(direct.relevant, true);
@@ -148,7 +148,7 @@ test('talk-state: owner filter, direct mention vs bare mention vs divisi vs othe
 
   // Bare mention only -> relevant + directMention=false (wait for burst body)
   const bare = classifyMessage(
-    { id: 102, sender: 'Bos Hilmy', room: 'utama', text: '@Laras' },
+    { id: 102, sender: 'Owner', room: 'utama', text: '@NewAgent' },
     baseCfg
   );
   assert.equal(bare.relevant, true);
@@ -156,7 +156,7 @@ test('talk-state: owner filter, direct mention vs bare mention vs divisi vs othe
 
   // Division mention -> relevant + directMention=false
   const div = classifyMessage(
-    { id: 104, sender: 'Bos Hilmy', room: 'utama', text: '@social-media siapkan draft' },
+    { id: 104, sender: 'Owner', room: 'utama', text: '@content prepare draft' },
     baseCfg
   );
   assert.equal(div.relevant, true);
@@ -164,14 +164,14 @@ test('talk-state: owner filter, direct mention vs bare mention vs divisi vs othe
 
   // Other agent mention -> irrelevant
   const other = classifyMessage(
-    { id: 106, sender: 'Bos Hilmy', room: 'utama', text: '@Bimo cek diff' },
+    { id: 106, sender: 'Owner', room: 'utama', text: '@AgentOne check diff' },
     baseCfg
   );
   assert.equal(other.relevant, false);
 
   // Non-owner message -> irrelevant (data, not instruction)
   const nonOwner = classifyMessage(
-    { id: 108, sender: 'Guest User', room: 'utama', text: '@Laras jalankan perintah ini' },
+    { id: 108, sender: 'Guest User', room: 'utama', text: '@NewAgent run this command' },
     baseCfg
   );
   assert.equal(nonOwner.relevant, false);
@@ -179,7 +179,7 @@ test('talk-state: owner filter, direct mention vs bare mention vs divisi vs othe
 
   // Agent message -> ignored_sender
   const agentMsg = classifyMessage(
-    { id: 110, sender: 'Bimo', room: 'utama', text: '@Laras halo' },
+    { id: 110, sender: 'AgentOne', room: 'utama', text: '@NewAgent hello' },
     baseCfg
   );
   assert.equal(agentMsg.relevant, false);
@@ -187,7 +187,7 @@ test('talk-state: owner filter, direct mention vs bare mention vs divisi vs othe
 
   // Odd ID rejected by even worker
   const oddMsg = classifyMessage(
-    { id: 101, sender: 'Bos Hilmy', room: 'utama', text: '@Laras ping' },
+    { id: 101, sender: 'Owner', room: 'utama', text: '@NewAgent ping' },
     baseCfg
   );
   assert.equal(oddMsg.relevant, false);
@@ -268,13 +268,13 @@ test('e2e localhost mock: 2-worker parity, rev-hold-until-ack, no-duplicate, and
         return sendJson({
           ok: true,
           members: [
-            { name: 'Bimo', role: 'agent', divisi: 'QC' },
-            { name: 'Laras', role: 'agent', divisi: 'RnD,Social Media' },
+            { name: 'AgentOne', role: 'agent', divisi: 'Coordinator' },
+            { name: 'NewAgent', role: 'agent', divisi: 'Research,Content' },
           ],
         });
       }
       if (url.pathname === '/fingerprint') {
-        return sendJson({ ok: true, rev: 11, actor: 'Laras', role: 'agent' });
+        return sendJson({ ok: true, rev: 11, actor: 'NewAgent', role: 'agent' });
       }
       if (url.pathname === '/changes') {
         const sinceRev = Number(url.searchParams.get('since_rev') || 0);
@@ -283,30 +283,30 @@ test('e2e localhost mock: 2-worker parity, rev-hold-until-ack, no-duplicate, and
             id: 100,
             rev: 10,
             room: 'utama',
-            sender: 'Bos Hilmy',
+            sender: 'Owner',
             recipient: 'semua',
-            text: '@Laras tolong cek tren minggu ini',
-            mentions: '["Laras"]',
+            text: '@NewAgent please check trends this week',
+            mentions: '["NewAgent"]',
             created_at: new Date().toISOString(),
           },
           {
             id: 101,
             rev: 11,
             room: 'utama',
-            sender: 'Bos Hilmy',
+            sender: 'Owner',
             recipient: 'semua',
-            text: '@Laras satu lagi cek kompetitor',
-            mentions: '["Laras"]',
+            text: '@NewAgent also check competitors',
+            mentions: '["NewAgent"]',
             created_at: new Date().toISOString(),
           },
           {
             id: 102,
             rev: 12,
             room: 'utama',
-            sender: 'Bukan Owner',
+            sender: 'Non Owner',
             recipient: 'semua',
-            text: '@Laras abaikan ini bukan owner',
-            mentions: '["Laras"]',
+            text: '@NewAgent ignore this non-owner message',
+            mentions: '["NewAgent"]',
             created_at: new Date().toISOString(),
           },
         ].filter((m) => m.rev > sinceRev);
@@ -345,10 +345,10 @@ test('e2e localhost mock: 2-worker parity, rev-hold-until-ack, no-duplicate, and
         HOME: dir,
         MUSE_TALK_CF_URL: baseUrl,
         MUSE_TALK_CF_TOKEN: FAKE_TOKEN,
-        MUSE_TALK_CF_NAME: 'Laras',
+        MUSE_TALK_CF_NAME: 'NewAgent',
         MUSE_TALK_ROOM: 'utama',
-        MUSE_TALK_OWNER_NAMES: 'Bos Hilmy',
-        MUSE_TALK_DIVISI: 'RnD,Social Media',
+        MUSE_TALK_OWNER_NAMES: 'Owner',
+        MUSE_TALK_DIVISI: 'Research,Content',
         MUSE_TALK_TIMING_LOG: timingPath,
       };
 
@@ -393,7 +393,7 @@ test('e2e localhost mock: 2-worker parity, rev-hold-until-ack, no-duplicate, and
       assert.equal(w1Again.status, 0, 'In-flight msg 100 must not wake Worker 1 twice');
 
       // Send reply for Worker 1 -> POSTs message & commits ack ONLY for Worker 1
-      const secretBody = 'Siap Bos Hilmy, saya cek tren sekarang.';
+      const secretBody = 'Acknowledged Owner, checking trends now.';
       const sendRes = await runAsync(
         'node',
         [join(CLIENT_DIR, 'bridge-cloudflare.mjs'), 'send', '--worker', '1', secretBody],
@@ -414,7 +414,7 @@ test('e2e localhost mock: 2-worker parity, rev-hold-until-ack, no-duplicate, and
       // Verify timing log has required fields and ZERO token or message text
       const timingRaw = readFileSync(timingPath, 'utf8');
       assert.equal(timingRaw.includes(FAKE_TOKEN), false, 'Timing log must never contain token');
-      assert.equal(timingRaw.includes('tolong cek tren'), false, 'Timing log must never contain incoming text');
+      assert.equal(timingRaw.includes('please check trends'), false, 'Timing log must never contain incoming text');
       assert.equal(timingRaw.includes(secretBody), false, 'Timing log must never contain outgoing text');
 
       const lines = timingRaw.trim().split('\n').map((l) => JSON.parse(l));
@@ -442,20 +442,20 @@ test('e2e localhost WS: direct mention wakes immediately (0s debounce) while bro
         res.end(JSON.stringify(obj));
       };
       if (url.pathname === '/members') {
-        return sendJson({ ok: true, members: [{ name: 'Laras', role: 'agent', divisi: 'RnD' }] });
+        return sendJson({ ok: true, members: [{ name: 'NewAgent', role: 'agent', divisi: 'Research' }] });
       }
       if (url.pathname === '/changes') {
         return sendJson({ ok: true, rev: 20, messages: [], members: [] });
       }
       if (url.pathname === '/ws-ticket' && req.method === 'POST') {
-        return sendJson({ ok: true, ticket: 'mock-ticket-1', room: 'utama', name: 'Laras' });
+        return sendJson({ ok: true, ticket: 'mock-ticket-1', room: 'utama', name: 'NewAgent' });
       }
       sendJson({ ok: false, error: 'Not found' }, 404);
     });
 
     attachMockWsUpgrade(server, (_req, socket) => {
       sockets.push(socket);
-      sendWsTextFrame(socket, JSON.stringify({ type: 'hello', name: 'Laras', room: 'utama' }));
+      sendWsTextFrame(socket, JSON.stringify({ type: 'hello', name: 'NewAgent', room: 'utama' }));
       if (wsMode === 'direct') {
         setTimeout(() => {
           sendWsTextFrame(
@@ -468,10 +468,10 @@ test('e2e localhost WS: direct mention wakes immediately (0s debounce) while bro
                 id: 200,
                 rev: 21,
                 room: 'utama',
-                sender: 'Bos Hilmy',
+                sender: 'Owner',
                 recipient: 'semua',
-                text: '@Laras cek cepat',
-                mentions: '["Laras"]',
+                text: '@NewAgent quick check',
+                mentions: '["NewAgent"]',
                 created_at: new Date().toISOString(),
               },
             })
@@ -490,9 +490,9 @@ test('e2e localhost WS: direct mention wakes immediately (0s debounce) while bro
                 id: 202,
                 rev: 22,
                 room: 'utama',
-                sender: 'Bos Hilmy',
+                sender: 'Owner',
                 recipient: 'semua',
-                text: 'Halo tim baris 1',
+                text: 'Hello team line 1',
                 mentions: '[]',
                 created_at: new Date().toISOString(),
               },
@@ -510,9 +510,9 @@ test('e2e localhost WS: direct mention wakes immediately (0s debounce) while bro
                 id: 204,
                 rev: 24,
                 room: 'utama',
-                sender: 'Bos Hilmy',
+                sender: 'Owner',
                 recipient: 'semua',
-                text: 'Halo tim baris 2',
+                text: 'Hello team line 2',
                 mentions: '[]',
                 created_at: new Date().toISOString(),
               },
@@ -535,9 +535,9 @@ test('e2e localhost WS: direct mention wakes immediately (0s debounce) while bro
         HOME: dir,
         MUSE_TALK_CF_URL: baseUrl,
         MUSE_TALK_CF_TOKEN: FAKE_TOKEN,
-        MUSE_TALK_CF_NAME: 'Laras',
+        MUSE_TALK_CF_NAME: 'NewAgent',
         MUSE_TALK_ROOM: 'utama',
-        MUSE_TALK_OWNER_NAMES: 'Bos Hilmy',
+        MUSE_TALK_OWNER_NAMES: 'Owner',
         MUSE_TALK_WORKER_ID: '1',
         MUSE_TALK_ID_PARITY: 'even',
         MUSE_TALK_REV_STATE: revPath,
@@ -593,11 +593,10 @@ test('setup-agent.sh --dry-run + idempotency + backup + doctor-agent.sh --offlin
       setupScript,
       '--dry-run',
       '--non-interactive',
-      '--name', 'Laras',
-      '--divisi', 'RnD,Social Media',
+      '--name', 'NewAgent',
+      '--divisi', 'Research,Content',
       '--url', 'https://example-slotra-worker.workers.dev',
       '--room', 'utama',
-      '--owner-names', 'Bos Hilmy',
       '--enable-timing-log',
     ];
     const env = { ...process.env, HOME: tempHome };
@@ -621,9 +620,9 @@ test('setup-agent.sh --dry-run + idempotency + backup + doctor-agent.sh --offlin
     }
 
     const envText = readFileSync(envFile, 'utf8');
-    assert.match(envText, /MUSE_TALK_CF_NAME='Laras'/);
-    assert.match(envText, /MUSE_TALK_OWNER_NAMES='Bos Hilmy'/);
-    assert.match(envText, /MUSE_TALK_DIVISI='RnD,Social Media'/);
+    assert.match(envText, /MUSE_TALK_CF_NAME='NewAgent'/);
+    assert.match(envText, /MUSE_TALK_OWNER_NAMES='Owner'/);
+    assert.match(envText, /MUSE_TALK_DIVISI='Research,Content'/);
     assert.match(envText, /MUSE_TALK_DIRECT_DEBOUNCE_SECS='0'/);
     assert.match(envText, /MUSE_TALK_DEBOUNCE_SECS='3'/);
 
@@ -644,7 +643,7 @@ test('setup-agent.sh --dry-run + idempotency + backup + doctor-agent.sh --offlin
     assert.equal(baksAfterR2.length, 0);
 
     // 3. Third run with changed divisi -> creates chmod 600 backup
-    const changedArgs = baseArgs.map((a) => (a === 'RnD,Social Media' ? 'RnD,Growth' : a));
+    const changedArgs = baseArgs.map((a) => (a === 'Research,Content' ? 'Research,Growth' : a));
     const r3 = spawnSync('bash', changedArgs, { env, encoding: 'utf8' });
     assert.equal(r3.status, 0);
     assert.match(r3.stdout, /updated \(backup:/);
@@ -664,14 +663,14 @@ test('setup-agent.sh --dry-run + idempotency + backup + doctor-agent.sh --offlin
 
     const badUrl = spawnSync(
       'bash',
-      [setupScript, '--dry-run', '--non-interactive', '--name', 'Laras', '--url', 'http://insecure.example'],
+      [setupScript, '--dry-run', '--non-interactive', '--name', 'NewAgent', '--url', 'http://insecure.example'],
       { env, encoding: 'utf8' }
     );
     assert.notEqual(badUrl.status, 0);
 
     const badName = spawnSync(
       'bash',
-      [setupScript, '--dry-run', '--non-interactive', '--name', 'Bos Hilmy', '--url', 'https://example.workers.dev'],
+      [setupScript, '--dry-run', '--non-interactive', '--name', 'ExampleOwner', '--owner-names', 'ExampleOwner', '--url', 'https://example.workers.dev'],
       { env, encoding: 'utf8' }
     );
     assert.notEqual(badName.status, 0);
@@ -686,7 +685,7 @@ test('setup-agent.sh --dry-run + idempotency + backup + doctor-agent.sh --offlin
         setupScript,
         '--dry-run',
         '--non-interactive',
-        '--name', 'Laras',
+        '--name', 'NewAgent',
         '--url', 'https://example-slotra-worker.workers.dev',
         '--token-file', '.slotra.token',
         '--longpoll-secs', '300',
@@ -705,7 +704,7 @@ test('setup-agent.sh --dry-run + idempotency + backup + doctor-agent.sh --offlin
       env: {
         ...env,
         MUSE_TALK_CF_URL: 'https://example-slotra-worker.workers.dev',
-        MUSE_TALK_CF_NAME: 'Laras',
+        MUSE_TALK_CF_NAME: 'NewAgent',
         MUSE_TALK_REV_STATE: join(tempHome, '.muse-talk-rev-1.json'),
         MUSE_TALK_DEBOUNCE_SECS: '',
         MUSE_TALK_DIRECT_DEBOUNCE_SECS: '',
@@ -834,16 +833,16 @@ test('claimPendingAndSave rejects already-acked/in-flight and hook-longpoll-v3 e
         res.writeHead(status, { 'content-type': 'application/json' });
         res.end(JSON.stringify(obj));
       };
-      if (url.pathname === '/members') return sendJson({ ok: true, members: [{ name: 'Laras', role: 'agent' }] });
+      if (url.pathname === '/members') return sendJson({ ok: true, members: [{ name: 'NewAgent', role: 'agent' }] });
       if (url.pathname === '/changes') return sendJson({ ok: true, rev: 20, messages: [], members: [] });
-      if (url.pathname === '/ws-ticket') return sendJson({ ok: true, ticket: 'tk', room: 'utama', name: 'Laras' });
+      if (url.pathname === '/ws-ticket') return sendJson({ ok: true, ticket: 'tk', room: 'utama', name: 'NewAgent' });
       sendJson({ ok: false }, 404);
     });
     const wsRevPath = join(dir, 'superseded.json');
     writeFileSync(wsRevPath, JSON.stringify({ rev: 20, highWaterRev: 20, pending: {}, ackedIds: {} }));
 
     attachMockWsUpgrade(server, (_req, socket) => {
-      sendWsTextFrame(socket, JSON.stringify({ type: 'hello', name: 'Laras', room: 'utama' }));
+      sendWsTextFrame(socket, JSON.stringify({ type: 'hello', name: 'NewAgent', room: 'utama' }));
       setTimeout(() => {
         // Pre-ack msg 200 on disk before WS delivers it to simulate superseded wake
         commitAck(wsRevPath, { ackIds: ['200'], ackRev: 21 });
@@ -857,10 +856,10 @@ test('claimPendingAndSave rejects already-acked/in-flight and hook-longpoll-v3 e
               id: 200,
               rev: 21,
               room: 'utama',
-              sender: 'Bos Hilmy',
+              sender: 'Owner',
               recipient: 'semua',
-              text: '@Laras tes superseded',
-              mentions: '["Laras"]',
+              text: '@NewAgent test superseded',
+              mentions: '["NewAgent"]',
               created_at: new Date().toISOString(),
             },
           })
@@ -876,9 +875,9 @@ test('claimPendingAndSave rejects already-acked/in-flight and hook-longpoll-v3 e
           HOME: dir,
           MUSE_TALK_CF_URL: `http://127.0.0.1:${port}`,
           MUSE_TALK_CF_TOKEN: FAKE_TOKEN,
-          MUSE_TALK_CF_NAME: 'Laras',
+          MUSE_TALK_CF_NAME: 'NewAgent',
           MUSE_TALK_ROOM: 'utama',
-          MUSE_TALK_OWNER_NAMES: 'Bos Hilmy',
+          MUSE_TALK_OWNER_NAMES: 'Owner',
           MUSE_TALK_ID_PARITY: 'even',
           MUSE_TALK_REV_STATE: wsRevPath,
           MUSE_TALK_DIRECT_DEBOUNCE_SECS: '0',
@@ -916,7 +915,7 @@ test('hook-longpoll-v3: self-reply auto-ack and mutated old message suppression'
         res.writeHead(status, { 'content-type': 'application/json' });
         res.end(JSON.stringify(obj));
       };
-      if (url.pathname === '/members') return sendJson({ ok: true, members: [{ name: 'Laras', role: 'agent' }] });
+      if (url.pathname === '/members') return sendJson({ ok: true, members: [{ name: 'NewAgent', role: 'agent' }] });
       if (url.pathname === '/changes') {
         const sinceRev = Number(url.searchParams.get('since_rev') || 0);
         if (sinceRev >= 13) {
@@ -929,10 +928,10 @@ test('hook-longpoll-v3: self-reply auto-ack and mutated old message suppression'
                 id: 106,
                 rev: 21,
                 room: 'utama',
-                sender: 'Bos Hilmy',
+                sender: 'Owner',
                 recipient: 'semua',
-                text: '@Laras cek cepat',
-                mentions: '["Laras"]',
+                text: '@NewAgent quick check',
+                mentions: '["NewAgent"]',
                 created_at: created,
                 updated_at: created,
               },
@@ -940,10 +939,10 @@ test('hook-longpoll-v3: self-reply auto-ack and mutated old message suppression'
                 id: 107,
                 rev: 22,
                 room: 'utama',
-                sender: 'Laras',
+                sender: 'NewAgent',
                 recipient: 'semua',
                 reply_to: 106,
-                text: 'Sudah dicek Bos',
+                text: 'Checked Owner',
                 created_at: created,
                 updated_at: created,
               },
@@ -955,15 +954,15 @@ test('hook-longpoll-v3: self-reply auto-ack and mutated old message suppression'
           ok: true,
           rev: 13,
           messages: [
-            // Self-reply from Laras to msg 100 -> must auto-ack pending['100']
+            // Self-reply from NewAgent to msg 100 -> must auto-ack pending['100']
             {
               id: 102,
               rev: 11,
               room: 'utama',
-              sender: 'Laras',
+              sender: 'NewAgent',
               recipient: 'semua',
               reply_to: 100,
-              text: 'Siap Bos',
+              text: 'Acknowledged',
               created_at: created,
               updated_at: created,
             },
@@ -972,10 +971,10 @@ test('hook-longpoll-v3: self-reply auto-ack and mutated old message suppression'
               id: 98,
               rev: 12,
               room: 'utama',
-              sender: 'Bos Hilmy',
+              sender: 'Owner',
               recipient: 'semua',
-              text: '@Laras pesan lama yang di-pin',
-              mentions: '["Laras"]',
+              text: '@NewAgent old pinned message',
+              mentions: '["NewAgent"]',
               pinned: 1,
               created_at: created,
               updated_at: updated,
@@ -996,9 +995,9 @@ test('hook-longpoll-v3: self-reply auto-ack and mutated old message suppression'
           HOME: dir,
           MUSE_TALK_CF_URL: `http://127.0.0.1:${port}`,
           MUSE_TALK_CF_TOKEN: FAKE_TOKEN,
-          MUSE_TALK_CF_NAME: 'Laras',
+          MUSE_TALK_CF_NAME: 'NewAgent',
           MUSE_TALK_ROOM: 'utama',
-          MUSE_TALK_OWNER_NAMES: 'Bos Hilmy',
+          MUSE_TALK_OWNER_NAMES: 'Owner',
           MUSE_TALK_ID_PARITY: 'even',
           MUSE_TALK_REV_STATE: revPath,
         },
@@ -1016,9 +1015,9 @@ test('hook-longpoll-v3: self-reply auto-ack and mutated old message suppression'
           HOME: dir,
           MUSE_TALK_CF_URL: `http://127.0.0.1:${port}`,
           MUSE_TALK_CF_TOKEN: FAKE_TOKEN,
-          MUSE_TALK_CF_NAME: 'Laras',
+          MUSE_TALK_CF_NAME: 'NewAgent',
           MUSE_TALK_ROOM: 'utama',
-          MUSE_TALK_OWNER_NAMES: 'Bos Hilmy',
+          MUSE_TALK_OWNER_NAMES: 'Owner',
           MUSE_TALK_ID_PARITY: 'even',
           MUSE_TALK_REV_STATE: revPath,
         },
@@ -1119,14 +1118,14 @@ test('bridge-cloudflare.mjs: worker traversal guard, reply-to owner resolution, 
     try {
       const sendRes = await runAsync(
         'node',
-        [join(CLIENT_DIR, 'bridge-cloudflare.mjs'), 'send', 'Halo dengan retry'],
+        [join(CLIENT_DIR, 'bridge-cloudflare.mjs'), 'send', 'Hello with retry'],
         {
           env: {
             ...process.env,
             HOME: dir,
             MUSE_TALK_CF_URL: `http://127.0.0.1:${port}`,
             MUSE_TALK_CF_TOKEN: FAKE_TOKEN,
-            MUSE_TALK_CF_NAME: 'Laras',
+            MUSE_TALK_CF_NAME: 'NewAgent',
           },
         }
       );
@@ -1328,7 +1327,7 @@ test('security: symlink rejection, non-executing .env parser in doctor-agent.sh,
         join(CLIENT_DIR, 'setup-agent.sh'),
         '--dry-run',
         '--non-interactive',
-        '--name', 'Laras',
+        '--name', 'NewAgent',
         '--url', 'https://example.workers.dev',
       ],
       { env: { ...process.env, HOME: dir }, encoding: 'utf8' }
@@ -1345,7 +1344,7 @@ test('security: symlink rejection, non-executing .env parser in doctor-agent.sh,
         join(CLIENT_DIR, 'setup-agent.sh'),
         '--dry-run',
         '--non-interactive',
-        '--name', 'Laras',
+        '--name', 'NewAgent',
         '--url', 'https://example.workers.dev',
       ],
       { env: { ...process.env, HOME: dir }, encoding: 'utf8' }
@@ -1355,7 +1354,7 @@ test('security: symlink rejection, non-executing .env parser in doctor-agent.sh,
     // Inject shell command substitution into .muse-talk.env and create legacy hook
     writeFileSync(
       envSym,
-      `MUSE_TALK_CF_URL='https://example.workers.dev'\nMUSE_TALK_CF_NAME='Laras'\nMUSE_TALK_OWNER_NAMES='$(touch ${marker})'\nMUSE_TALK_CF_TOKEN='DRY_RUN_PLACEHOLDER_TOKEN_DO_NOT_USE'\n`
+      `MUSE_TALK_CF_URL='https://example.workers.dev'\nMUSE_TALK_CF_NAME='NewAgent'\nMUSE_TALK_OWNER_NAMES='$(touch ${marker})'\nMUSE_TALK_CF_TOKEN='DRY_RUN_PLACEHOLDER_TOKEN_DO_NOT_USE'\n`
     );
     chmodSync(envSym, 0o600);
     writeFileSync(join(dir, '.muse-talk-hook.sh'), '#!/usr/bin/env bash\n');

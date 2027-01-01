@@ -80,6 +80,27 @@ object Strings {
         "Note: Android WebView only supports auth on HTTP proxy. Use SOCKS5 without credentials."
     )
     fun checkUpdateLabel(lang: AppLanguage) = tr(lang, "Cek Update Sekarang", "Check for Updates")
+    fun checkingUpdate(lang: AppLanguage) = tr(lang, "Memeriksa pembaruan...", "Checking for updates...")
+    fun downloadingUpdate(lang: AppLanguage, percent: Int) = tr(
+        lang,
+        "Mengunduh pembaruan... $percent%",
+        "Downloading update... $percent%"
+    )
+    fun checkUpdateSupporting(lang: AppLanguage, versionName: String) = tr(
+        lang,
+        "Versi saat ini v$versionName · Ketuk untuk periksa",
+        "Current version v$versionName · Tap to check"
+    )
+    fun updateCheckFailed(lang: AppLanguage, detail: String?) = if (!detail.isNullOrBlank()) {
+        tr(lang, "Gagal memeriksa pembaruan ($detail)", "Update check failed ($detail)")
+    } else {
+        tr(lang, "Gagal memeriksa pembaruan.", "Update check failed.")
+    }
+    fun updateDownloadFailed(lang: AppLanguage, detail: String?) = if (!detail.isNullOrBlank()) {
+        tr(lang, "Gagal mengunduh pembaruan ($detail)", "Update download failed ($detail)")
+    } else {
+        tr(lang, "Gagal mengunduh pembaruan.", "Update download failed.")
+    }
     fun upToDate(lang: AppLanguage) = tr(lang, "Aplikasi sudah versi terbaru.", "App is up to date.")
     fun updateAvailable(lang: AppLanguage, version: String) = tr(
         lang,

@@ -13,6 +13,8 @@ node_modules/
 
 docs/*
 !docs/AGENT-SETUP.md
+!docs/CLOUDFLARE-SETUP.md
+!docs/APP-SETUP.md
 cloudflare-worker/README.md
 cloudflare-worker/wrangler.toml
 cloudflare-worker/.dev.vars

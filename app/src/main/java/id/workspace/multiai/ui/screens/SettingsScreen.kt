@@ -63,6 +63,7 @@ fun SettingsScreen(
     webViewStatus: WebViewStatus,
     ipCheckResult: IpCheckResult?,
     isCheckingIp: Boolean,
+    isCheckingUpdate: Boolean,
     updateProgress: Float?,
     availableUpdate: UpdateManifest?,
     onSelectTheme: (AppThemeId) -> Unit,
@@ -71,7 +72,6 @@ fun SettingsScreen(
     onUpdateGlobalProxy: (ProxyConfig) -> Unit,
     onUpdateIpCheckUrl: (String) -> Unit,
     onRunIpCheck: () -> Unit,
-    onUpdateManifestUrl: (String) -> Unit,
     onCheckUpdate: () -> Unit,
     onInstallAvailableUpdate: (UpdateManifest) -> Unit,
     onDismissAvailableUpdate: () -> Unit,
@@ -86,7 +86,6 @@ fun SettingsScreen(
     val scope = rememberCoroutineScope()
     var showGlobalProxyDialog by remember { mutableStateOf(false) }
     var showIpUrlDialog by remember { mutableStateOf(false) }
-    var showManifestUrlDialog by remember { mutableStateOf(false) }
     var showTalkConfigDialog by remember { mutableStateOf(false) }
     var showAutoApproveDialog by remember { mutableStateOf(false) }
     var talkTestResult by remember { mutableStateOf<String?>(null) }
@@ -301,23 +300,24 @@ fun SettingsScreen(
             HorizontalDivider(color = MaterialTheme.colorScheme.outline)
             GroupedListItem(
                 headline = Strings.checkUpdateLabel(lang),
-                supporting = if (updateProgress != null) "${(updateProgress * 100).toInt()}%" else settings.updateManifestUrl,
+                supporting = when {
+                    updateProgress != null -> Strings.downloadingUpdate(lang, (updateProgress * 100).toInt())
+                    isCheckingUpdate -> Strings.checkingUpdate(lang)
+                    else -> Strings.checkUpdateSupporting(lang, BuildConfig.VERSION_NAME)
+                },
                 leading = { Icon(AppIcons.Refresh, contentDescription = null) },
-                onClick = if (updateProgress == null) onCheckUpdate else null
+                onClick = if (updateProgress == null && !isCheckingUpdate) onCheckUpdate else null
             )
             if (updateProgress != null) {
                 LinearProgressIndicator(
                     progress = { updateProgress },
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
                 )
+            } else if (isCheckingUpdate) {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
+                )
             }
-            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-            GroupedListItem(
-                headline = Strings.tr(lang, "URL Manifest Update", "Update Manifest URL"),
-                supporting = settings.updateManifestUrl,
-                trailing = { Icon(AppIcons.ChevronRight, contentDescription = null) },
-                onClick = { showManifestUrlDialog = true }
-            )
             HorizontalDivider(color = MaterialTheme.colorScheme.outline)
             GroupedListItem(
                 headline = Strings.webViewLabel(lang),
@@ -397,7 +397,7 @@ fun SettingsScreen(
                             value = customUrls,
                             onValueChange = { customUrls = it },
                             label = { Text(Strings.tr(lang, "Daftar URL / Domain", "Allowed URLs / Domains")) },
-                            placeholder = { Text("muse.ai, docs.google.com, github.com") },
+                            placeholder = { Text("muse.ai, docs.google.com, example.com") },
                             minLines = 2,
                             maxLines = 4,
                             modifier = Modifier.fillMaxWidth()
@@ -425,31 +425,6 @@ fun SettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showAutoApproveDialog = false }) { Text(Strings.cancel(lang)) }
-            }
-        )
-    }
-
-    if (showManifestUrlDialog) {
-        var text by remember(settings.updateManifestUrl) { mutableStateOf(settings.updateManifestUrl) }
-        AlertDialog(
-            onDismissRequest = { showManifestUrlDialog = false },
-            title = { Text("Update Manifest URL") },
-            text = {
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    if (text.isNotBlank()) onUpdateManifestUrl(text.trim())
-                    showManifestUrlDialog = false
-                }) { Text(Strings.save(lang)) }
-            },
-            dismissButton = {
-                TextButton(onClick = { showManifestUrlDialog = false }) { Text(Strings.cancel(lang)) }
             }
         )
     }
